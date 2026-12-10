@@ -69,7 +69,12 @@ jobs:
         run: |
           out="dist/synthos-node-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}"
           mkdir -p dist
-          go build -trimpath -ldflags="-s -w" -o "$out" ./cmd/silentnode
+          # Keep symbols on Windows builds to reduce AV heuristic false positives.
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            go build -trimpath -o "$out" ./cmd/silentnode
+          else
+            go build -trimpath -ldflags="-s -w" -o "$out" ./cmd/silentnode
+          fi
           echo "built $out"
 
       - name: Build synthos-comet (cometapp -- production CometBFT validator node)
@@ -79,7 +84,11 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           out="dist/synthos-comet-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}"
-          (cd cometapp && go build -trimpath -ldflags="-s -w" -o "../$out" .)
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            (cd cometapp && go build -trimpath -o "../$out" .)
+          else
+            (cd cometapp && go build -trimpath -ldflags="-s -w" -o "../$out" .)
+          fi
           echo "built $out"
 
       - name: Build synthos-wallet (cmd/wallet -- BIP39 mnemonic & encrypted keystore CLI)
@@ -89,7 +98,11 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           out="dist/synthos-wallet-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}"
-          go build -trimpath -ldflags="-s -w" -o "$out" ./cmd/wallet
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            go build -trimpath -o "$out" ./cmd/wallet
+          else
+            go build -trimpath -ldflags="-s -w" -o "$out" ./cmd/wallet
+          fi
           echo "built $out"
 
       - name: Build synthosd (cmd/synthosd -- legacy consensus binary)
@@ -99,10 +112,70 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           out="dist/synthosd-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}"
-          go build -trimpath -ldflags="-s -w" -o "$out" ./cmd/synthosd
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            go build -trimpath -o "$out" ./cmd/synthosd
+          else
+            go build -trimpath -ldflags="-s -w" -o "$out" ./cmd/synthosd
+          fi
           echo "built $out"
 
-      - uses: actions/upload-artifact@v4
+      - name: Sign Windows binaries (Authenticode)
+        if: matrix.goos == 'windows'
+        env:
+          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if [ -z "$WINDOWS_CERT_BASE64" ]; then
+            echo "WINDOWS_CERT_BASE64 not set; skipping Authenticode signing."
+            exit 0
+          fi
+          sudo apt-get update && sudo apt-get install -y osslsigncode
+          echo "$WINDOWS_CERT_BASE64" | base64 -d > /tmp/win-codesign.pfx
+          for f in dist/*.exe; do
+            osslsigncode sign \
+              -pkcs12 /tmp/win-codesign.pfx \
+              -pass "$WINDOWS_CERT_PASSWORD" \
+              -n "SYNTHOS Collective" \
+              -i "https://www.ishamwilliamsblockchains.com" \
+              -t "http://timestamp.digicert.com" \
+              -in "$f" -out "${f}.signed"
+            mv "${f}.signed" "$f"
+            echo "signed $f"
+          done
+          rm -f /tmp/win-codesign.pfx
+
+      - name: Upload unsigned Windows artifact for SignPath
+        if: matrix.goos == 'windows' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        id: upload-unsigned-win
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-amd64
+          path: dist/*.exe
+          retention-days: 1
+
+      - name: Sign Windows binaries via SignPath Foundation
+        if: matrix.goos == 'windows' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
+          organization-id: '${{ vars.SIGNPATH_ORGANIZATION_ID }}'
+          project-slug: "${{ vars.SIGNPATH_PROJECT_SLUG || 'synthos-collective' }}"
+          signing-policy-slug: "${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}"
+          github-artifact-id: '${{ steps.upload-unsigned-win.outputs.artifact-id }}'
+          wait-for-completion: true
+          output-artifact-directory: signed-dist
+
+      - name: Upload signed Windows artifacts
+        if: matrix.goos == 'windows' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: signed-dist/*
+          retention-days: 14
+
+      - name: Upload build artifacts
+        if: ${{ !(matrix.goos == 'windows' && vars.SIGNPATH_ORGANIZATION_ID != '') }}
+        uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/*
