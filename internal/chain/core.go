@@ -437,7 +437,47 @@ var dexTxTypes = map[string]bool{
 	"dex_swap":             true,
 }
 
+const (
+	// SelfTransferFixActivationHeight is the block height at which the From == To
+	// self-transfer credit fix activates.
+	SelfTransferFixActivationHeight int64 = 500000
+
+	// MetadataLimitActivationHeight is the block height at which transaction metadata
+	// size limits activate.
+	MetadataLimitActivationHeight int64 = 500000
+
+	MaxMetadataEntries    = 16
+	MaxMetadataKeyBytes   = 64
+	MaxMetadataValueBytes = 512
+	MaxMetadataTotalBytes = 4096
+)
+
+// ValidateMetadataLimits enforces per-transaction metadata count and byte limits.
+func ValidateMetadataLimits(metadata []KeyValuePair) error {
+	if len(metadata) > MaxMetadataEntries {
+		return fmt.Errorf("metadata exceeds max %d entries", MaxMetadataEntries)
+	}
+	totalBytes := 0
+	for _, kv := range metadata {
+		if len(kv.Key) > MaxMetadataKeyBytes {
+			return fmt.Errorf("metadata key %q exceeds max %d bytes", kv.Key, MaxMetadataKeyBytes)
+		}
+		if len(kv.Value) > MaxMetadataValueBytes {
+			return fmt.Errorf("metadata value for key %q exceeds max %d bytes", kv.Key, MaxMetadataValueBytes)
+		}
+		totalBytes += len(kv.Key) + len(kv.Value)
+		if totalBytes > MaxMetadataTotalBytes {
+			return fmt.Errorf("total metadata size exceeds max %d bytes", MaxMetadataTotalBytes)
+		}
+	}
+	return nil
+}
+
 func (s *State) ApplyTx(tx Tx) error {
+	return s.ApplyTxAtHeight(tx, 0)
+}
+
+func (s *State) ApplyTxAtHeight(tx Tx, height int64) error {
 	if err := tx.Verify(); err != nil {
 		return err
 	}
@@ -489,7 +529,17 @@ func (s *State) ApplyTx(tx Tx) error {
 	// Every transaction credits the recipient the sender named, in full.
 	// There is no hidden redirect, commission skim, or special-cased
 	// address in this path — what the sender specifies is what gets paid.
-	nextRecipient := to
+	// From SelfTransferFixActivationHeight onward, when From == To, alias
+	// nextRecipient to the already-debited sender account so the credited
+	// amount is not dropped on writeback. Below that height, preserve the
+	// historical writeback behavior for deterministic replay.
+	selfFixActive := height >= SelfTransferFixActivationHeight
+	var nextRecipient Account
+	if selfFixActive && tx.From == tx.To {
+		nextRecipient = from
+	} else {
+		nextRecipient = to
+	}
 	if tx.AssetID == "" || tx.AssetID == "syn" {
 		nextBalance, err := safeAdd(nextRecipient.Balance, tx.Amount)
 		if err != nil {
@@ -511,8 +561,12 @@ func (s *State) ApplyTx(tx Tx) error {
 		return err
 	}
 
-	s.Set(tx.To, nextRecipient)
-	s.Set(tx.From, from)
+	if selfFixActive && tx.From == tx.To {
+		s.Set(tx.From, nextRecipient)
+	} else {
+		s.Set(tx.To, nextRecipient)
+		s.Set(tx.From, from)
+	}
 	return nil
 }
 

@@ -68,6 +68,11 @@ type TxContext struct {
 // after a failed transaction should apply it to a Clone and keep the clone
 // only on success.
 func ApplyTransaction(st *State, tx Tx, ctx TxContext) error {
+	if int64(ctx.Height) >= MetadataLimitActivationHeight {
+		if err := ValidateMetadataLimits(tx.Metadata); err != nil {
+			return err
+		}
+	}
 	if int64(ctx.Height) >= FeeModelV3ActivationHeight {
 		baseFee := st.EffectiveBaseFee(int64(ctx.Height))
 		if tx.Fee < RequiredFeeV3(tx, baseFee) {
@@ -85,7 +90,7 @@ func ApplyTransaction(st *State, tx Tx, ctx TxContext) error {
 		}
 		return st.applyValidatorTxCtx(tx, txType, validatorTxContext{height: ctx.Height, params: ctx.Staking, chainID: ctx.ChainID})
 	}
-	return st.ApplyTx(tx)
+	return st.ApplyTxAtHeight(tx, int64(ctx.Height))
 }
 
 // FeeSplit holds the breakdown of applied block fees.

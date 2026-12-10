@@ -43,9 +43,10 @@
       <div class="panel pad">
         <div class="eyebrow">1-Click Background Node — earn your validator bond</div>
         <h1>Click once. Run silently in the background.</h1>
-        <p>Download and click <b>silentnode.exe</b>. It automatically installs into your user folder, registers to start at login (no Administrator prompt or terminal window needed), creates your local Ed25519 identity, and sends real signed heartbeats every 15 seconds while your computer is on.</p>
+        <p>Download and run <b>silentnode.exe</b>. It runs cleanly in user space (no Administrator prompt, no registry persistence, no open inbound ports), creates your local Ed25519 identity, and sends real signed heartbeats every 15 seconds while running.</p>
         <div class="row">
-          <a id="oneClickExeBtn" class="btn primary" href="https://82-29-54-7.sslip.io/downloads/silentnode.exe" download="silentnode.exe" style="text-decoration:none">⚡ Download 1-Click Node (Windows .exe)</a>
+          <a id="oneClickExeBtn" class="btn primary" href="https://82-29-54-7.sslip.io/downloads/silentnode.exe" download="silentnode.exe" style="text-decoration:none">⚡ Download Node (Windows .exe)</a>
+          <a class="btn" href="https://github.com/elpresidentebutch-ctrl/synthos-collective/releases/latest" target="_blank" rel="noopener" style="text-decoration:none">GitHub Releases (.exe &amp; SHA256SUMS)</a>
           <button id="startBtn" class="btn">One-Click Installer (.bat)</button>
           <a class="btn" href="https://82-29-54-7.sslip.io/downloads/synthos-node-darwin-arm64" download="synthos-node-darwin-arm64" style="text-decoration:none">macOS (Apple Silicon)</a>
           <a class="btn" href="https://82-29-54-7.sslip.io/downloads/synthos-node-linux-amd64" download="synthos-node-linux-amd64" style="text-decoration:none">Linux (x64)</a>
@@ -57,8 +58,9 @@
           <button id="clearBtn" class="btn danger">Clear local session</button>
         </div>
               <div style="margin-top:14px;padding:10px 14px;background:rgba(59,130,246,0.1);border-left:3px solid #3b82f6;border-radius:4px;font-size:13px;color:#cbd5e1">
-          💡 <strong>Windows SmartScreen Notice:</strong> If Microsoft Defender shows <em>"Windows protected your PC"</em>, click <strong>"More info"</strong> ➔ <strong>"Run anyway"</strong>. SYNTHOS is 100% open-source software (Apache 2.0).
-          <div style="margin-top:6px;font-size:12px;color:#94a3b8">Prefer a 1-click terminal install? Run in PowerShell: <code style="background:#0f172a;padding:2px 6px;border-radius:3px;color:#38bdf8">irm https://82-29-54-7.sslip.io/install.ps1 | iex</code></div>
+          💡 <strong>Windows SmartScreen &amp; Browser Download Notice:</strong> While our Windows Authenticode publisher certificate is being finalized, browsers and Microsoft Defender may flag unsigned <code>.exe</code> downloads. If Edge blocks the download, click <strong>⋯ ➔ Keep ➔ Show more ➔ Keep anyway</strong>; if SmartScreen shows <em>"Windows protected your PC"</em>, click <strong>"More info"</strong> ➔ <strong>"Run anyway"</strong>. SYNTHOS is 100% open-source software (Apache 2.0).
+          <div style="margin-top:6px;font-size:12px;color:#94a3b8">Prefer PowerShell? Run: <code style="background:#0f172a;padding:2px 6px;border-radius:3px;color:#38bdf8">irm https://82-29-54-7.sslip.io/api/node/windows-installer.ps1 | iex</code></div>
+          <div style="margin-top:4px;font-size:12px;color:#94a3b8">Or build &amp; run directly from source (never flagged): <code style="background:#0f172a;padding:2px 6px;border-radius:3px;color:#38bdf8">go run ./cmd/silentnode</code></div>
         </div>
         <div style="margin-top:10px;padding:12px 14px;background:rgba(242,196,93,0.1);border-left:3px solid #f2c45d;border-radius:4px;font-size:13px;color:#ffe0a0">
           ⚡ <strong>Important Power Setting:</strong> Your screen can go to sleep, but <strong>not the actual computer itself</strong>. To reach 30 days of verified uptime for the 10,000 SYN first reward, the machine must stay awake and online so it keeps sending signed heartbeats. Setting your monitor or display to turn off / sleep is 100% fine, but the computer itself must not sleep or hibernate.
