@@ -20,5 +20,4 @@
      - **SYNTHOS Collective™**
      - **www.IshamWilliamsBlockchains™**
      - **James Isham Williams Sr.™**
-     - **Immortal Anchor™** *(replaces retired Legacy Anchor)*
    - Never use `®` until an official USPTO Certificate of Registration is issued.

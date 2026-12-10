@@ -98,7 +98,7 @@ Because `Tx.validateBasic()` requires `Amount > 0` and `Fee > 0`, and unknown `T
 
 ## 6. Optional Batching Mode (Hourly Merkle Root)
 
-To reduce on-chain fee spend from `10 SYN` per proof to `10 SYN` per batch (analogous to **Immortal Anchor™** / Base checkpoints):
+To reduce on-chain fee spend from `10 SYN` per proof to `10 SYN` per batch (analogous to Base checkpoints):
 
 - **Queue & Schedule:** `POST /api/proof/seal` enqueues validated `hash` digests in a durable pending queue and returns an immediate `pending` ticket (or users opt into `instant` vs. `batched`). Every hour (or when `count` hits a threshold), the sealing service builds a binary SHA-256 Merkle tree over the queued leaves (sorted or ordered with `leaf_index`) and submits **one** proof transaction:
   - `From`: `SEALER_ADDRESS`, `To`: `PROOF_ADDRESS`, `Amount`: `1`, `Fee`: `>= max(baseFee, 10)`
