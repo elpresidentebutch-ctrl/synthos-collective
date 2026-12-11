@@ -14,7 +14,7 @@ export HOME=/var/lib/synthos-ci
 export GOPATH=/var/lib/synthos-ci/go
 export GOCACHE=/var/lib/synthos-ci/.cache/go-build
 export TMPDIR=/var/lib/synthos-ci/tmp
-export PATH=/usr/local/go/bin:$GOPATH/bin:$PATH
+export PATH=/usr/local/go/bin:$GOPATH/bin:$HOME/.local/bin:$HOME/.asdf/shims:$PATH
 
 # Report each run's result to GitHub as a "synthos-ci" commit status, so
 # commits and pull requests show a real pass/fail check without GitHub Actions.
@@ -98,6 +98,26 @@ BUILD_OK=1
 go build -trimpath -o /dev/null ./cmd/silentnode >> "$BUILD_LOG" 2>&1 || BUILD_OK=0
 go build -trimpath -o /dev/null ./cmd/wallet >> "$BUILD_LOG" 2>&1 || BUILD_OK=0
 go build -trimpath -o /dev/null ./cmd/filecoin-archive >> "$BUILD_LOG" 2>&1 || BUILD_OK=0
+
+if [ -d starknet-anchor/relayer ]; then
+  echo "[CI] Verifying Starknet Go relayer..." | tee -a "$BUILD_LOG"
+  (cd starknet-anchor/relayer && go test -v ./... && go build -trimpath -o /dev/null .) >> "$BUILD_LOG" 2>&1 || BUILD_OK=0
+fi
+
+if [ -f starknet-anchor/Scarb.toml ]; then
+  if command -v scarb >/dev/null 2>&1; then
+    echo "[CI] Building Cairo contract (scarb build)..." | tee -a "$BUILD_LOG"
+    (cd starknet-anchor && scarb build) >> "$BUILD_LOG" 2>&1 || BUILD_OK=0
+    if command -v snforge >/dev/null 2>&1; then
+      echo "[CI] Testing Cairo contract (snforge test)..." | tee -a "$BUILD_LOG"
+      (cd starknet-anchor && snforge test) >> "$BUILD_LOG" 2>&1 || BUILD_OK=0
+    else
+      echo "[CI] Cairo tests: SKIPPED (snforge not installed)" | tee -a "$BUILD_LOG"
+    fi
+  else
+    echo "[CI] Cairo: SKIPPED (scarb/snforge not installed)" | tee -a "$BUILD_LOG"
+  fi
+fi
 
 if [ "$BUILD_OK" = 1 ]; then
   echo "[CI] Binary Builds: PASS" | tee -a "$BUILD_LOG"
