@@ -144,37 +144,7 @@ jobs:
           done
           rm -f /tmp/win-codesign.pfx
 
-      - name: Upload unsigned Windows artifact for SignPath
-        if: matrix.goos == 'windows' && vars.SIGNPATH_ORGANIZATION_ID != ''
-        id: upload-unsigned-win
-        uses: actions/upload-artifact@v4
-        with:
-          name: unsigned-windows-amd64
-          path: dist/*.exe
-          retention-days: 1
-
-      - name: Sign Windows binaries via SignPath Foundation
-        if: matrix.goos == 'windows' && vars.SIGNPATH_ORGANIZATION_ID != ''
-        uses: signpath/github-action-submit-signing-request@v3
-        with:
-          api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
-          organization-id: '${{ vars.SIGNPATH_ORGANIZATION_ID }}'
-          project-slug: "${{ vars.SIGNPATH_PROJECT_SLUG || 'synthos-collective' }}"
-          signing-policy-slug: "${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}"
-          github-artifact-id: '${{ steps.upload-unsigned-win.outputs.artifact-id }}'
-          wait-for-completion: true
-          output-artifact-directory: signed-dist
-
-      - name: Upload signed Windows artifacts
-        if: matrix.goos == 'windows' && vars.SIGNPATH_ORGANIZATION_ID != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: signed-dist/*
-          retention-days: 14
-
       - name: Upload build artifacts
-        if: ${{ !(matrix.goos == 'windows' && vars.SIGNPATH_ORGANIZATION_ID != '') }}
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.goos }}-${{ matrix.goarch }}
