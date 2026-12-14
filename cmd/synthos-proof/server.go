@@ -1,0 +1,866 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"synthos-collective/internal/chain"
+)
+
+// SealAuthorizer gates POST /api/seal.
+// Step 1 uses AdminTokenAuthorizer.
+// Step 3 (Stripe) will plug in a PaidSealAuthorizer implementing this interface
+// (verifying a Stripe Checkout Session / PaymentIntent or paid API credit).
+type SealAuthorizer interface {
+	AuthorizeSeal(r *http.Request) error
+}
+
+// AdminTokenAuthorizer requires a server-side admin bearer token.
+type AdminTokenAuthorizer struct {
+	Token string
+}
+
+func (a AdminTokenAuthorizer) AuthorizeSeal(r *http.Request) error {
+	if a.Token == "" {
+		return fmt.Errorf("sealing is disabled: admin token not configured")
+	}
+	got := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(strings.ToLower(got), "bearer ") {
+		got = strings.TrimSpace(got[7:])
+	} else {
+		got = strings.TrimSpace(r.Header.Get("X-Admin-Token"))
+	}
+	if len(got) == 0 || subtle.ConstantTimeCompare([]byte(got), []byte(a.Token)) != 1 {
+		return fmt.Errorf("unauthorized: valid admin token required")
+	}
+	return nil
+}
+
+// ipRateLimiter implements a simple per-IP token bucket.
+type ipRateLimiter struct {
+	mu      sync.Mutex
+	buckets map[string]*tokenBucket
+	rate    float64 // tokens per second
+	burst   float64
+}
+
+type tokenBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+func newIPRateLimiter(perMinute int, burst int) *ipRateLimiter {
+	if perMinute <= 0 {
+		return nil
+	}
+	if burst <= 0 {
+		burst = 1
+	}
+	return &ipRateLimiter{
+		buckets: make(map[string]*tokenBucket),
+		rate:    float64(perMinute) / 60.0,
+		burst:   float64(burst),
+	}
+}
+
+func (l *ipRateLimiter) allow(ip string) bool {
+	if l == nil {
+		return true
+	}
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if len(l.buckets) > 10000 {
+		cutoff := now.Add(-10 * time.Minute)
+		for k, b := range l.buckets {
+			if b.last.Before(cutoff) {
+				delete(l.buckets, k)
+			}
+		}
+	}
+
+	b, ok := l.buckets[ip]
+	if !ok {
+		l.buckets[ip] = &tokenBucket{tokens: l.burst - 1, last: now}
+		return true
+	}
+	elapsed := now.Sub(b.last).Seconds()
+	b.tokens += elapsed * l.rate
+	if b.tokens > l.burst {
+		b.tokens = l.burst
+	}
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+const (
+	defaultMinSealerBalance uint64 = 50
+	maxTestModeSeals        int    = 10
+	maxFounderSealsPerDay   int    = 25
+)
+
+// Server serves the SYNTHOS Proof™ HTTP API.
+type Server struct {
+	Client              ChainClient
+	Sealer              *Sealer
+	SealerAddr          chain.Address
+	Index               *ProofIndex
+	Sessions            *SessionStore
+	Authorizer          SealAuthorizer
+	PaidAuthorizer      SealAuthorizer // Optional legacy hook
+	FounderTokenSHA256  string
+	FounderPassEnabled  bool
+	MaxFounderPerDay    int
+	Stripe              StripeClient
+	StripeWebhookSecret string
+	TestCheckoutEnabled bool
+	SiteURL             string
+	MinSealerBalance    uint64
+	RateLimiter         *ipRateLimiter
+	TrustProxy          bool
+	Logger              *log.Logger
+	ExpectedChainID     string
+
+	sealMu         sync.Mutex
+	sessionMu      sync.Mutex
+	founderDayMu   sync.Mutex
+	founderDay     string
+	founderDayUsed int
+}
+
+// Handler returns the configured HTTP handler with CORS, rate limiting, and logging.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/api/health", s.handleHealth)
+	mux.HandleFunc("/api/seal", s.handleSeal)
+	mux.HandleFunc("/api/founder-seal", s.handleFounderSeal)
+	mux.HandleFunc("/api/request-seal", s.handleRequestSeal)
+	mux.HandleFunc("/api/stripe/webhook", s.handleStripeWebhook)
+	mux.HandleFunc("/api/session/", s.handleGetSession)
+	mux.HandleFunc("/api/proof/", s.handleGetProof)
+	mux.HandleFunc("/api/verify", s.handleVerify)
+	mux.HandleFunc("/api/certificate/", s.handleCertificate)
+
+	return s.withLogging(s.withCORS(s.withRateLimit(mux)))
+}
+
+func (s *Server) minBalance() uint64 {
+	if s.MinSealerBalance > 0 {
+		return s.MinSealerBalance
+	}
+	return defaultMinSealerBalance
+}
+
+func (s *Server) siteURL() string {
+	if s.SiteURL != "" {
+		return strings.TrimRight(s.SiteURL, "/")
+	}
+	return "https://ishamwilliamsblockchains.com"
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	chainID := s.ExpectedChainID
+	var latestHeight int64
+	var sealerBalance uint64
+	ok := true
+
+	if s.Client != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		if st, err := s.Client.Status(ctx); err == nil {
+			if st.ChainID != "" {
+				chainID = st.ChainID
+			}
+			latestHeight = st.Height
+		} else {
+			ok = false
+		}
+		if s.SealerAddr != "" {
+			if bal, err := s.Client.AccountBalance(ctx, s.SealerAddr); err == nil {
+				sealerBalance = bal
+			} else {
+				ok = false
+			}
+		}
+	}
+	lowBalance := sealerBalance < s.minBalance()
+	stripeEnabled := s.Stripe != nil && s.StripeWebhookSecret != ""
+	testMode := s.Stripe != nil && s.Stripe.IsTestMode()
+	testSealsUsed := 0
+	if s.Sessions != nil {
+		testSealsUsed = s.Sessions.CountTestSealed()
+	}
+
+	status := http.StatusOK
+	if !ok {
+		status = http.StatusServiceUnavailable
+	}
+	writeJSON(w, status, map[string]any{
+		"ok":                    ok,
+		"chain_id":              chainID,
+		"latest_height":         latestHeight,
+		"sealer_balance_syn":    sealerBalance,
+		"low_balance":           lowBalance,
+		"stripe_enabled":        stripeEnabled,
+		"test_mode":             testMode,
+		"test_checkout_enabled": s.TestCheckoutEnabled,
+		"test_seals_used":       testSealsUsed,
+		"test_seals_limit":      maxTestModeSeals,
+	})
+}
+
+func (s *Server) handleSeal(w http.ResponseWriter, r *http.Request) {
+	s.sealWithAuthorizer(w, r, s.Authorizer, http.StatusUnauthorized)
+}
+
+func (s *Server) handleFounderSeal(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !s.FounderPassEnabled || strings.TrimSpace(s.FounderTokenSHA256) == "" {
+		writeError(w, http.StatusServiceUnavailable, "founder pass is disabled")
+		return
+	}
+
+	got := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(strings.ToLower(got), "bearer ") {
+		got = strings.TrimSpace(got[7:])
+	} else {
+		got = strings.TrimSpace(r.Header.Get("X-Founder-Token"))
+	}
+	sum := sha256.Sum256([]byte(got))
+	gotHex := hex.EncodeToString(sum[:])
+	wantHex := strings.ToLower(strings.TrimSpace(s.FounderTokenSHA256))
+	if len(got) == 0 || len(gotHex) != len(wantHex) || subtle.ConstantTimeCompare([]byte(gotHex), []byte(wantHex)) != 1 {
+		writeError(w, http.StatusUnauthorized, "invalid founder code")
+		return
+	}
+
+	var req struct {
+		Hash string `json:"hash"`
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "failed to read request body")
+		return
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if !chain.IsValidSHA256Hex(req.Hash) {
+		writeError(w, http.StatusBadRequest, "hash must be 64 lowercase hex characters")
+		return
+	}
+
+	s.sealMu.Lock()
+	defer s.sealMu.Unlock()
+
+	if existing, ok := s.Index.Get(req.Hash); ok {
+		writeJSON(w, http.StatusOK, existing)
+		return
+	}
+
+	limit := s.MaxFounderPerDay
+	if limit <= 0 {
+		limit = maxFounderSealsPerDay
+	}
+	today := time.Now().UTC().Format("2006-01-02")
+	s.founderDayMu.Lock()
+	if s.founderDay != today {
+		s.founderDay = today
+		s.founderDayUsed = 0
+	}
+	if s.founderDayUsed >= limit {
+		s.founderDayMu.Unlock()
+		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("daily founder seal limit (%d) reached", limit))
+		return
+	}
+	s.founderDayUsed++
+	s.founderDayMu.Unlock()
+
+	rec, err := s.Sealer.Seal(r.Context(), req.Hash)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "sealing failed: "+err.Error())
+		return
+	}
+	if err := s.Index.Put(rec); err != nil {
+		writeError(w, http.StatusInternalServerError, "sealed on-chain but failed to persist index: "+err.Error())
+		return
+	}
+	if s.Logger != nil {
+		s.Logger.Printf("founder_seal hash=%s time=%s tx_id=%s", rec.Hash, rec.BlockTimeUTC, rec.TxID)
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+// handleRequestSeal creates a Stripe Checkout Session for a $1 SYNTHOS Proof™ seal.
+// If the hash is already sealed, it returns the existing proof with no charge.
+func (s *Server) handleRequestSeal(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.Stripe == nil {
+		writeError(w, http.StatusServiceUnavailable, "public sealing is disabled until Stripe is configured")
+		return
+	}
+	if s.Stripe.IsTestMode() {
+		if !s.TestCheckoutEnabled {
+			writeError(w, http.StatusServiceUnavailable, "test checkout is currently disabled")
+			return
+		}
+		if s.Sessions != nil && s.Sessions.CountTestSealed() >= maxTestModeSeals {
+			writeError(w, http.StatusServiceUnavailable, "test-mode seal limit reached")
+			return
+		}
+	}
+
+	var req struct {
+		Hash string `json:"hash"`
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "failed to read request body")
+		return
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if !chain.IsValidSHA256Hex(req.Hash) {
+		writeError(w, http.StatusBadRequest, "hash must be 64 lowercase hex characters")
+		return
+	}
+
+	if existing, ok := s.Index.Get(req.Hash); ok {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"already_sealed": true,
+			"proof":          existing,
+		})
+		return
+	}
+
+	if s.Client != nil && s.SealerAddr != "" {
+		bal, err := s.Client.AccountBalance(r.Context(), s.SealerAddr)
+		if err != nil || bal < s.minBalance() {
+			writeError(w, http.StatusServiceUnavailable, "temporarily unavailable")
+			return
+		}
+	}
+
+	successURL := s.siteURL() + "/prove/success?session_id={CHECKOUT_SESSION_ID}"
+	cancelURL := s.siteURL() + "/prove"
+	sess, err := s.Stripe.CreateCheckoutSession(r.Context(), req.Hash, successURL, cancelURL)
+	if err != nil {
+		if s.Logger != nil {
+			s.Logger.Printf("stripe checkout create error: %v", err)
+		}
+		writeError(w, http.StatusBadGateway, "unable to start checkout session")
+		return
+	}
+
+	if s.Sessions != nil {
+		_ = s.Sessions.Put(SessionRecord{
+			SessionID: sess.SessionID,
+			Hash:      req.Hash,
+			Status:    SessionStatusPending,
+			TestMode:  s.Stripe.IsTestMode(),
+			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"already_sealed": false,
+		"session_id":     sess.SessionID,
+		"checkout_url":   sess.CheckoutURL,
+		"test_mode":      s.Stripe.IsTestMode(),
+	})
+}
+
+func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.Stripe == nil || s.StripeWebhookSecret == "" {
+		writeError(w, http.StatusServiceUnavailable, "stripe webhook not configured")
+		return
+	}
+
+	payload, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "failed to read webhook body")
+		return
+	}
+	if err := VerifyStripeSignature(payload, r.Header.Get("Stripe-Signature"), s.StripeWebhookSecret, time.Now()); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid webhook signature")
+		return
+	}
+
+	var evt struct {
+		Type string `json:"type"`
+		Data struct {
+			Object struct {
+				ID            string            `json:"id"`
+				PaymentStatus string            `json:"payment_status"`
+				PaymentIntent string            `json:"payment_intent"`
+				Metadata      map[string]string `json:"metadata"`
+			} `json:"object"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(payload, &evt); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid webhook JSON")
+		return
+	}
+
+	if evt.Type != "checkout.session.completed" || evt.Data.Object.PaymentStatus != "paid" {
+		writeJSON(w, http.StatusOK, map[string]any{"received": true})
+		return
+	}
+
+	sessionID := evt.Data.Object.ID
+	piID := evt.Data.Object.PaymentIntent
+	hash := strings.TrimSpace(strings.ToLower(evt.Data.Object.Metadata["hash"]))
+	if sessionID == "" || !chain.IsValidSHA256Hex(hash) {
+		writeError(w, http.StatusBadRequest, "missing valid session id or metadata.hash")
+		return
+	}
+
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+
+	if s.Sessions != nil {
+		if existing, ok := s.Sessions.Get(sessionID); ok && (existing.Status == SessionStatusSealed || existing.Status == SessionStatusRefunded) {
+			writeJSON(w, http.StatusOK, map[string]any{"received": true, "status": existing.Status})
+			return
+		}
+	}
+
+	if s.Stripe.IsTestMode() {
+		if !s.TestCheckoutEnabled || (s.Sessions != nil && s.Sessions.CountTestSealed() >= maxTestModeSeals) {
+			refundID, _ := s.Stripe.RefundPaymentIntent(r.Context(), piID)
+			if s.Sessions != nil {
+				_ = s.Sessions.Put(SessionRecord{
+					SessionID:     sessionID,
+					Hash:          hash,
+					Status:        SessionStatusRefunded,
+					TestMode:      true,
+					PaymentIntent: piID,
+					RefundID:      refundID,
+					Error:         "test-mode sealing disabled or limit reached",
+					UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
+				})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"received": true, "status": SessionStatusRefunded})
+			return
+		}
+	}
+
+	rec, sealErr := s.sealWithRetry(r.Context(), hash, 3)
+	if sealErr == nil {
+		if s.Sessions != nil {
+			_ = s.Sessions.Put(SessionRecord{
+				SessionID:     sessionID,
+				Hash:          hash,
+				Status:        SessionStatusSealed,
+				TestMode:      s.Stripe.IsTestMode(),
+				PaymentIntent: piID,
+				Proof:         &rec,
+				UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "status": SessionStatusSealed})
+		return
+	}
+
+	// Sealing failed after retries: automatically refund payment so we never keep
+	// money for a seal that did not happen.
+	if s.Logger != nil {
+		s.Logger.Printf("sealing failed for session=%s after retries (%v); issuing automatic refund", sessionID, sealErr)
+	}
+	refundID, refErr := s.Stripe.RefundPaymentIntent(r.Context(), piID)
+	errMsg := sealErr.Error()
+	if refErr != nil {
+		errMsg = fmt.Sprintf("seal failed (%v); refund failed (%v)", sealErr, refErr)
+		if s.Logger != nil {
+			s.Logger.Printf("automatic refund failed for session=%s: %v", sessionID, refErr)
+		}
+	}
+	if s.Sessions != nil {
+		_ = s.Sessions.Put(SessionRecord{
+			SessionID:     sessionID,
+			Hash:          hash,
+			Status:        SessionStatusRefunded,
+			PaymentIntent: piID,
+			RefundID:      refundID,
+			Error:         errMsg,
+			UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"received": true, "status": SessionStatusRefunded})
+}
+
+func (s *Server) sealWithRetry(ctx context.Context, hash string, attempts int) (ProofRecord, error) {
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		s.sealMu.Lock()
+		if existing, ok := s.Index.Get(hash); ok {
+			s.sealMu.Unlock()
+			return existing, nil
+		}
+		rec, err := s.Sealer.Seal(ctx, hash)
+		if err == nil {
+			err = s.Index.Put(rec)
+		}
+		s.sealMu.Unlock()
+		if err == nil {
+			return rec, nil
+		}
+		lastErr = err
+		if i < attempts-1 {
+			select {
+			case <-ctx.Done():
+				return ProofRecord{}, ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+	}
+	return ProofRecord{}, lastErr
+}
+
+func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	sessionID := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/session/"))
+	if sessionID == "" || strings.Contains(sessionID, "/") {
+		writeError(w, http.StatusBadRequest, "invalid session_id")
+		return
+	}
+	if s.Sessions == nil {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	rec, ok := s.Sessions.Get(sessionID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) sealWithAuthorizer(w http.ResponseWriter, r *http.Request, auth SealAuthorizer, rejectStatus int) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if auth != nil {
+		if err := auth.AuthorizeSeal(r); err != nil {
+			writeError(w, rejectStatus, err.Error())
+			return
+		}
+	}
+
+	var req struct {
+		Hash string `json:"hash"`
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "failed to read request body")
+		return
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if !chain.IsValidSHA256Hex(req.Hash) {
+		writeError(w, http.StatusBadRequest, "hash must be 64 lowercase hex characters")
+		return
+	}
+
+	// Serialize sealing per hash to ensure idempotency without duplicate txs.
+	s.sealMu.Lock()
+	defer s.sealMu.Unlock()
+
+	if existing, ok := s.Index.Get(req.Hash); ok {
+		writeJSON(w, http.StatusOK, existing)
+		return
+	}
+
+	// Step 3 (Stripe) hook: before sealing a new hash, verify payment/credit here
+	// or inside SealAuthorizer when transitioning from admin-only to paid seals.
+
+	rec, err := s.Sealer.Seal(r.Context(), req.Hash)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "sealing failed: "+err.Error())
+		return
+	}
+	if err := s.Index.Put(rec); err != nil {
+		writeError(w, http.StatusInternalServerError, "sealed on-chain but failed to persist index: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleGetProof(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	hash := strings.TrimPrefix(r.URL.Path, "/api/proof/")
+	if !chain.IsValidSHA256Hex(hash) {
+		writeError(w, http.StatusBadRequest, "hash must be 64 lowercase hex characters")
+		return
+	}
+	rec, ok := s.Index.Get(hash)
+	if !ok {
+		writeError(w, http.StatusNotFound, "proof not found in local index")
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	txID := strings.TrimSpace(r.URL.Query().Get("tx_id"))
+	hash := strings.TrimSpace(r.URL.Query().Get("hash"))
+	if txID == "" {
+		writeError(w, http.StatusBadRequest, "tx_id query parameter is required")
+		return
+	}
+	if hash != "" && !chain.IsValidSHA256Hex(hash) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"match":  false,
+			"reason": "hash must be 64 lowercase hex characters",
+			"tx_id":  txID,
+			"hash":   hash,
+		})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	committed, err := s.Client.FetchTx(ctx, txID)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"match":  false,
+			"reason": "on-chain lookup failed: " + err.Error(),
+			"tx_id":  txID,
+			"hash":   hash,
+		})
+		return
+	}
+
+	if err := chain.VerifyOfficialProofTx(committed.Tx, committed.ExecCode, s.SealerAddr, chain.ProofSinkAddress, hash); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"match":          false,
+			"reason":         err.Error(),
+			"tx_id":          txID,
+			"height":         committed.Height,
+			"block_time_utc": committed.BlockTimeUTC,
+			"hash":           hash,
+			"sealer":         string(s.SealerAddr),
+			"proof_address":  string(chain.ProofSinkAddress),
+		})
+		return
+	}
+
+	var onChainHash string
+	for _, kv := range committed.Tx.Metadata {
+		if kv.Key == "hash" {
+			onChainHash = kv.Value
+			break
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"match":          true,
+		"reason":         "official SYNTHOS Proof™ verified on-chain",
+		"tx_id":          txID,
+		"height":         committed.Height,
+		"block_time_utc": committed.BlockTimeUTC,
+		"hash":           onChainHash,
+		"sealer":         string(s.SealerAddr),
+		"proof_address":  string(chain.ProofSinkAddress),
+	})
+}
+
+func (s *Server) handleCertificate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	hash := strings.TrimPrefix(r.URL.Path, "/api/certificate/")
+	if !chain.IsValidSHA256Hex(hash) {
+		writeError(w, http.StatusBadRequest, "hash must be 64 lowercase hex characters")
+		return
+	}
+	rec, ok := s.Index.Get(hash)
+	if !ok {
+		writeError(w, http.StatusNotFound, "proof not found in local index")
+		return
+	}
+
+	pdfBytes, err := GenerateCertificatePDF(rec)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to generate certificate: "+err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="synthos-proof-%s.pdf"`, hash[:8]))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pdfBytes)
+}
+
+func (s *Server) withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// POST /api/seal and POST /api/stripe/webhook are strictly server-to-server:
+		// never emit browser CORS headers on them.
+		if methods, allowHeaders, ok := corsPolicyForPath(r.URL.Path); ok {
+			origin := r.Header.Get("Origin")
+			if isAllowedOrigin(origin) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Methods", methods)
+				w.Header().Set("Access-Control-Allow-Headers", allowHeaders)
+				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition")
+			}
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func corsPolicyForPath(path string) (methods, allowHeaders string, ok bool) {
+	switch {
+	case path == "/api/founder-seal":
+		return "POST, OPTIONS", "Content-Type, Authorization, X-Founder-Token", true
+	case path == "/api/request-seal":
+		return "POST, OPTIONS", "Content-Type", true
+	case path == "/health" ||
+		path == "/api/health" ||
+		path == "/api/verify" ||
+		strings.HasPrefix(path, "/api/proof/") ||
+		strings.HasPrefix(path, "/api/certificate/") ||
+		strings.HasPrefix(path, "/api/session/"):
+		return "GET, OPTIONS", "Content-Type", true
+	default:
+		return "", "", false
+	}
+}
+
+func isAllowedOrigin(origin string) bool {
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme != "https" || u.Port() != "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	switch host {
+	case "ishamwilliamsblockchains.com",
+		"www.ishamwilliamsblockchains.com",
+		"synthoscollective.lovable.app":
+		return true
+	}
+	if strings.HasSuffix(host, ".lovable.app") && len(host) > len(".lovable.app") {
+		return true
+	}
+	if strings.HasSuffix(host, ".lovableproject.com") && len(host) > len(".lovableproject.com") {
+		return true
+	}
+	return false
+}
+
+func (s *Server) withRateLimit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.RateLimiter != nil && !s.RateLimiter.allow(s.clientIP(r)) {
+			writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) withLogging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rw := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rw, r)
+		if s.Logger != nil {
+			s.Logger.Printf("%s %s status=%d ip=%s dur=%s",
+				r.Method, r.URL.Path, rw.status, s.clientIP(r), time.Since(start).Round(time.Millisecond))
+		}
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	if s.TrustProxy {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			if ip := strings.TrimSpace(parts[0]); ip != "" {
+				return ip
+			}
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
