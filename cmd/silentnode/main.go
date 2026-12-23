@@ -47,6 +47,7 @@ var cliNodeID string
 var cliPrintKey bool
 var cliDaemon bool
 var cliForeground bool
+var cliUninstall bool
 var cliPayoutAddress string
 
 type nodeKey struct {
@@ -104,7 +105,21 @@ func main() {
 	flag.BoolVar(&cliPrintKey, "print-key", false, "print this node's identity (ID, public key, key file location) and exit, without starting the node")
 	flag.BoolVar(&cliDaemon, "daemon", false, "run as detached background daemon")
 	flag.BoolVar(&cliForeground, "foreground", false, "run directly in the current foreground process")
+	flag.BoolVar(&cliUninstall, "uninstall", false, "remove auto-start and Windows uninstall registration")
 	flag.Parse()
+
+	if cliUninstall {
+		if err := uninstallNode(); err != nil {
+			log.Fatalf("uninstall error: %v", err)
+		}
+		return
+	}
+
+	if !cliPrintKey && !cliForeground && !cliDaemon {
+		if !ensureFirstRunConsent() {
+			return
+		}
+	}
 
 	if cliNodeID == "" {
 		cliNodeID = os.Getenv("SYNTHOS_NODE_ID")

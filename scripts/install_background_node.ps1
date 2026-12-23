@@ -1,9 +1,10 @@
-param(
+﻿param(
   [string]$InstallDir = "",
   [string]$RelayUrls = "",
   [switch]$NoLaunchAtLogin,
   [switch]$NoDesktopShortcut,
-  [switch]$NoStart
+  [switch]$NoStart,
+  [switch]$Accept
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,13 +13,33 @@ $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
 
 if ($InstallDir -eq "") {
-  $InstallDir = Join-Path $env:LOCALAPPDATA "SynthosCollective\BackgroundNode"
+  $InstallDir = Join-Path $env:LOCALAPPDATA "SynthosCollective\Node"
 }
 if ($RelayUrls -eq "") {
   $RelayUrls = if ($env:SYNTHOS_RELAY_URLS) { $env:SYNTHOS_RELAY_URLS } else { "http://127.0.0.1:8090" }
 }
 
-$exeName = "synthos-silent-node.exe"
+if (!$Accept) {
+  Write-Host "========================================================================"
+  Write-Host "  SYNTHOS Collective(TM) Proof-of-Uptime Node Installer"
+  Write-Host "========================================================================"
+  Write-Host "What this installer does:"
+  Write-Host "  - Installs silentnode.exe to: $InstallDir"
+  Write-Host "  - Stores your local Ed25519 key & status in: $env:APPDATA\SynthosCollective"
+  Write-Host "  - Sends outbound-only signed heartbeats (no open inbound ports)"
+  if (!$NoLaunchAtLogin) {
+    Write-Host "  - Registers user auto-start via HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+  }
+  Write-Host "  - Registers a standard Windows Apps & Features uninstall entry"
+  Write-Host "========================================================================"
+  $reply = Read-Host "Do you agree to install and configure the node? (Y/N)"
+  if ($reply -notmatch "^[Yy]") {
+    Write-Host "Installation cancelled by user."
+    exit 0
+  }
+}
+
+$exeName = "silentnode.exe"
 $builtExe = Join-Path $repo $exeName
 $installedExe = Join-Path $InstallDir $exeName
 $envFile = Join-Path $InstallDir "node.env.ps1"
@@ -31,7 +52,7 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $statusPath) | Out-Null
 
 Write-Host "Building SYNTHOS background node..."
-go build -o $builtExe ./cmd/silentnode
+go build -trimpath -ldflags="-H windowsgui" -o $builtExe ./cmd/silentnode
 Copy-Item -Path $builtExe -Destination $installedExe -Force
 
 @"
@@ -48,7 +69,7 @@ if (`$running) {
   Write-Host "SYNTHOS background node is already running."
   exit 0
 }
-Start-Process -FilePath `$exe -WorkingDirectory "$InstallDir" -WindowStyle Hidden
+Start-Process -FilePath `$exe -ArgumentList "--foreground" -WorkingDirectory "$InstallDir"
 Write-Host "SYNTHOS background node started."
 Write-Host "Status file: $statusPath"
 "@ | Set-Content -Path $startScript -Encoding UTF8
@@ -116,9 +137,30 @@ if (!$NoDesktopShortcut) {
 }
 
 if (!$NoLaunchAtLogin) {
-  $startup = [Environment]::GetFolderPath("Startup")
-  New-Shortcut -Path (Join-Path $startup "Synthos Background Node.lnk") -Target $powershell -Arguments $shortcutArgs -WorkingDirectory $InstallDir -Description "Launch SYNTHOS background node at login"
+  $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+  New-Item -Path $runKey -Force | Out-Null
+  Set-ItemProperty -Path $runKey -Name "SynthosCollectiveNode" -Value "`"$installedExe`" --foreground"
 }
+
+$uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\SynthosCollectiveNode"
+New-Item -Path $uninstallKey -Force | Out-Null
+Set-ItemProperty -Path $uninstallKey -Name "DisplayName" -Value "SYNTHOS Collective™ Node"
+Set-ItemProperty -Path $uninstallKey -Name "Publisher" -Value "SYNTHOS Collective™"
+Set-ItemProperty -Path $uninstallKey -Name "DisplayVersion" -Value "1.3.0.0"
+Set-ItemProperty -Path $uninstallKey -Name "InstallLocation" -Value $InstallDir
+Set-ItemProperty -Path $uninstallKey -Name "UninstallString" -Value "`"$installedExe`" --uninstall"
+Set-ItemProperty -Path $uninstallKey -Name "NoModify" -Value 1 -Type DWord
+Set-ItemProperty -Path $uninstallKey -Name "NoRepair" -Value 1 -Type DWord
+
+$consentPath = Join-Path $env:APPDATA "SynthosCollective\install-consent.json"
+@{
+  accepted    = $true
+  accepted_at = (Get-Date).ToUniversalTime().ToString("o")
+  install_dir = $InstallDir
+  exe_path    = $installedExe
+  auto_start  = (!$NoLaunchAtLogin)
+  version     = "1.3.0.0"
+} | ConvertTo-Json | Set-Content -Path $consentPath -Encoding UTF8
 
 if (!$NoStart) {
   & $startScript

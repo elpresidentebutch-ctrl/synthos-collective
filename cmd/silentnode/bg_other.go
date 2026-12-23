@@ -82,3 +82,11 @@ func keepSystemAwakeAllowScreenSleep() {
 		_ = exec.Command("caffeinate", "-i", "-w", fmt.Sprintf("%d", os.Getpid())).Start()
 	}
 }
+
+func ensureFirstRunConsent() bool {
+	return true
+}
+
+func uninstallNode() error {
+	return nil
+}

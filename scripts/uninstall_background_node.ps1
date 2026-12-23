@@ -6,13 +6,28 @@ param(
 )
 
 if ($InstallDir -eq "") {
-  $InstallDir = Join-Path $env:LOCALAPPDATA "SynthosCollective\BackgroundNode"
+  $InstallDir = Join-Path $env:LOCALAPPDATA "SynthosCollective\Node"
 }
 
-$exe = Join-Path $InstallDir "synthos-silent-node.exe"
-$procs = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $exe }
-foreach ($proc in $procs) {
-  Stop-Process -Id $proc.ProcessId -Force
+foreach ($exeName in @("silentnode.exe", "synthos-silent-node.exe")) {
+  $exe = Join-Path $InstallDir $exeName
+  $procs = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $exe }
+  foreach ($proc in $procs) {
+    Stop-Process -Id $proc.ProcessId -Force
+  }
+}
+
+$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+if (Test-Path $runKey) {
+  Remove-ItemProperty -Path $runKey -Name "SynthosCollectiveNode" -ErrorAction SilentlyContinue
+}
+$uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\SynthosCollectiveNode"
+if (Test-Path $uninstallKey) {
+  Remove-Item -Path $uninstallKey -Recurse -Force -ErrorAction SilentlyContinue
+}
+$consentPath = Join-Path $env:APPDATA "SynthosCollective\install-consent.json"
+if (Test-Path $consentPath) {
+  Remove-Item -LiteralPath $consentPath -Force -ErrorAction SilentlyContinue
 }
 
 $shortcutPaths = @(

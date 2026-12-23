@@ -69,9 +69,10 @@ jobs:
         run: |
           out="dist/synthos-node-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}"
           mkdir -p dist
-          # Keep symbols on Windows builds to reduce AV heuristic false positives.
+          # Keep symbols on Windows builds to reduce AV heuristic false positives,
+          # and use -H windowsgui so auto-start does not flash a console window.
           if [ "${{ matrix.goos }}" = "windows" ]; then
-            go build -trimpath -o "$out" ./cmd/silentnode
+            go build -trimpath -ldflags="-H windowsgui" -o "$out" ./cmd/silentnode
           else
             go build -trimpath -ldflags="-s -w" -o "$out" ./cmd/silentnode
           fi
