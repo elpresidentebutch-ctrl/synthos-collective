@@ -23,10 +23,11 @@ import (
 	"time"
 
 	"synthos-collective/internal/consensus"
+	"synthos-collective/internal/wallet"
 )
 
 const defaultRelayURLs = "https://82-29-54-7.sslip.io,http://127.0.0.1:8085"
-const defaultChainRPC = "https://rpc.ishamwilliamsblockchains.com"
+const defaultChainRPC = "https://82-29-54-7.sslip.io"
 const heartbeatEvery = 15 * time.Second
 const provingTargetDays = 30.0
 
@@ -106,6 +107,7 @@ func main() {
 	flag.BoolVar(&cliDaemon, "daemon", false, "run as detached background daemon")
 	flag.BoolVar(&cliForeground, "foreground", false, "run directly in the current foreground process")
 	flag.BoolVar(&cliUninstall, "uninstall", false, "remove auto-start and Windows uninstall registration")
+	flag.StringVar(&cliPayoutAddress, "payout", "", "optional payout wallet address (0x...)")
 	flag.Parse()
 
 	if cliUninstall {
@@ -125,7 +127,7 @@ func main() {
 		cliNodeID = os.Getenv("SYNTHOS_NODE_ID")
 	}
 
-	key, privateKey, created, err := loadOrCreateNodeKey()
+	key, privateKey, created, newMnemonic, recoveryFile, err := loadOrCreateNodeKey()
 	if err != nil {
 		log.Fatalf("node key error: %v", err)
 	}
@@ -135,7 +137,7 @@ func main() {
 		createdTime = time.Now().UTC()
 	}
 
-	printIdentity(key, createdTime, created)
+	printIdentity(key, createdTime, created, newMnemonic, recoveryFile)
 	if cliPrintKey {
 		return
 	}
@@ -182,6 +184,12 @@ func main() {
 	if dashPath != "" {
 		log.Printf("Local validator dashboard active at: %s", dashPath)
 	}
+	startTrayIcon(node.NodeID, dashPath, func() {
+		select {
+		case sigChan <- syscall.SIGTERM:
+		default:
+		}
+	})
 
 	ticker := time.NewTicker(heartbeatEvery)
 	defer ticker.Stop()
@@ -263,34 +271,86 @@ func setupDaemonLogging() {
 	}
 }
 
-func loadOrCreateNodeKey() (nodeKey, ed25519.PrivateKey, bool, error) {
+func walletRecoveryPath() string {
+	return filepath.Join(filepath.Dir(keyPath()), "wallet-recovery-words.txt")
+}
+
+// ensureNodeWallet generates a 12-word BIP-39 SYN wallet if the node does not
+// already have a PayoutAddress configured, and writes a one-time recovery sheet.
+func ensureNodeWallet(key *nodeKey) (bool, string, string, error) {
+	if key.PayoutAddress != "" {
+		return false, "", "", nil
+	}
+	mnemonic, err := wallet.NewMnemonic(12)
+	if err != nil {
+		return false, "", "", fmt.Errorf("generate 12-word mnemonic: %w", err)
+	}
+	w, err := wallet.FromMnemonic(mnemonic, "")
+	if err != nil {
+		return false, "", "", fmt.Errorf("derive wallet from mnemonic: %w", err)
+	}
+	addr, err := w.Address()
+	if err != nil {
+		return false, "", "", fmt.Errorf("wallet address: %w", err)
+	}
+	key.PayoutAddress = string(addr)
+
+	recPath := walletRecoveryPath()
+	_ = os.MkdirAll(filepath.Dir(recPath), 0o700)
+	words := strings.Fields(mnemonic)
+	var b strings.Builder
+	b.WriteString("SYNTHOS Collective(TM) - NODE WALLET RECOVERY SHEET\n")
+	b.WriteString("===================================================\n")
+	b.WriteString(fmt.Sprintf("Your Public Wallet Address (safe to share): %s\n\n", key.PayoutAddress))
+	b.WriteString("YOUR 12 SECRET RECOVERY WORDS:\n")
+	b.WriteString("Write these 12 words down on paper in exact order (1-12).\n")
+	b.WriteString("Put that paper somewhere safe and DO NOT lose it.\n")
+	b.WriteString("NEVER share these 12 words with anyone! Only share your 0x... address.\n\n")
+	for i, word := range words {
+		b.WriteString(fmt.Sprintf("%2d. %s\n", i+1, word))
+	}
+	b.WriteString("\nOnce you have written these 12 words on paper, delete this file.\n")
+	_ = os.WriteFile(recPath, []byte(b.String()), 0o600)
+
+	return true, mnemonic, recPath, nil
+}
+
+func loadOrCreateNodeKey() (nodeKey, ed25519.PrivateKey, bool, string, string, error) {
 	path := keyPath()
 	if body, err := os.ReadFile(path); err == nil {
 		var key nodeKey
 		if err := json.Unmarshal(body, &key); err != nil {
-			return nodeKey{}, nil, false, err
+			return nodeKey{}, nil, false, "", "", err
 		}
 		privateKey, err := privateKeyFromHex(key.PrivateKey)
 		if err != nil {
-			return nodeKey{}, nil, false, err
+			return nodeKey{}, nil, false, "", "", err
 		}
 		if key.NodeID == "" || key.PublicKey == "" {
-			return nodeKey{}, nil, false, fmt.Errorf("stored key is missing node_id or public_key")
+			return nodeKey{}, nil, false, "", "", fmt.Errorf("stored key is missing node_id or public_key")
 		}
 		if cliNodeID != "" {
 			key.NodeID = cliNodeID
 		}
+		dirty := false
 		if cliPayoutAddress != "" && key.PayoutAddress != cliPayoutAddress {
 			key.PayoutAddress = cliPayoutAddress
+			dirty = true
+		}
+		walletCreated, mnemonic, recPath, wErr := ensureNodeWallet(&key)
+		if wErr != nil {
+			return nodeKey{}, nil, false, "", "", wErr
+		}
+		if dirty || walletCreated {
 			body, _ := json.MarshalIndent(key, "", "  ")
 			_ = os.WriteFile(path, body, 0o600)
 		}
-		return key, privateKey, false, nil
+		return key, privateKey, false, mnemonic, recPath, nil
 	}
 
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return nodeKey{}, nil, false, err
+		return nodeKey{}, nil, false, "", "", err
 	}
 	nodeID := cliNodeID
 	if nodeID == "" {
@@ -305,17 +365,21 @@ func loadOrCreateNodeKey() (nodeKey, ed25519.PrivateKey, bool, error) {
 		Format:        "synthos-validating-ed25519-v1",
 		PayoutAddress: cliPayoutAddress,
 	}
+	_, mnemonic, recPath, wErr := ensureNodeWallet(&key)
+	if wErr != nil {
+		return nodeKey{}, nil, false, "", "", wErr
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nodeKey{}, nil, false, err
+		return nodeKey{}, nil, false, "", "", err
 	}
 	body, _ := json.MarshalIndent(key, "", "  ")
 	if err := os.WriteFile(path, body, 0o600); err != nil {
-		return nodeKey{}, nil, false, err
+		return nodeKey{}, nil, false, "", "", err
 	}
-	return key, privateKey, true, nil
+	return key, privateKey, true, mnemonic, recPath, nil
 }
 
-func printIdentity(key nodeKey, createdAt time.Time, created bool) {
+func printIdentity(key nodeKey, createdAt time.Time, created bool, newMnemonic string, recoveryFile string) {
 	elapsed := time.Since(createdAt)
 	days := elapsed.Hours() / 24.0
 	mult := streakMultiplierForDays(days)
@@ -332,11 +396,27 @@ func printIdentity(key nodeKey, createdAt time.Time, created bool) {
 	fmt.Printf("   Status:        %s\n", status)
 	payout := key.PayoutAddress
 	if payout == "" {
-		payout = "Not configured (set in Synthos-Node-Status.html to receive monthly rewards)"
+		payout = "Not configured"
 	}
 	fmt.Printf("   Payout Wallet: %s\n", payout)
 	fmt.Printf("   Key File:      %s\n", keyPath())
 	fmt.Println("========================================================================")
+	if newMnemonic != "" {
+		words := strings.Fields(newMnemonic)
+		fmt.Println("   ★ NEW SYN WALLET CREATED FOR THIS NODE!")
+		fmt.Printf("   Wallet Address: %s  (safe to share to receive SYN)\n", key.PayoutAddress)
+		fmt.Println("   WRITE THESE 12 WORDS ON PAPER & PUT IT SOMEWHERE SAFE (NEVER SHARE):")
+		for i, word := range words {
+			fmt.Printf("     %2d. %-14s", i+1, word)
+			if (i+1)%3 == 0 {
+				fmt.Println()
+			}
+		}
+		if recoveryFile != "" {
+			fmt.Printf("   Recovery Sheet: %s (delete after writing on paper)\n", recoveryFile)
+		}
+		fmt.Println("========================================================================")
+	}
 	fmt.Println("   • Runs silently in background with ZERO open inbound ports.")
 	fmt.Println("   • Actively receives, verifies, and signs network block proposals.")
 	fmt.Println("   • Approved operators: 10,000 SYN after 30 days of verified uptime, then 5,000 SYN a month.")
@@ -369,11 +449,12 @@ func syncRealMainnetTip(ctx context.Context, relayURLs []string, node *silentNod
 		Tip       string `json:"tip"`
 		StateRoot string `json:"state_root"`
 	}
-	endpoints := make([]string, 0, len(relayURLs)+1)
+	endpoints := make([]string, 0, len(relayURLs)*2+2)
 	for _, r := range relayURLs {
-		endpoints = append(endpoints, strings.TrimRight(r, "/")+"/api/chain/status")
+		base := strings.TrimRight(r, "/")
+		endpoints = append(endpoints, base+"/api/explorer/status", base+"/status")
 	}
-	endpoints = append(endpoints, defaultChainRPC+"/status")
+	endpoints = append(endpoints, defaultChainRPC+"/api/explorer/status", defaultChainRPC+"/status")
 
 	for _, ep := range endpoints {
 		reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -942,6 +1023,7 @@ func writeDashboardHTML(node silentNode) string {
 
     <div class="actions">
       <button class="btn" onclick="navigator.clipboard.writeText('%s'); this.textContent='Copied Node ID!';">Copy Node ID (%s)</button>
+      <button class="btn" onclick="navigator.clipboard.writeText('%s'); this.textContent='Copied Wallet Address!';">Copy Wallet Address</button>
       <a class="btn sec" href="%s/api/nodes/%s" target="_blank" rel="noreferrer">View Live Network Proof JSON</a>
       <a class="btn sec" href="https://www.ishamwilliamsblockchains.com/nodes" target="_blank" rel="noreferrer">Open Web Portal</a>
     </div>
@@ -1036,6 +1118,7 @@ func writeDashboardHTML(node silentNode) string {
 		node.HeartbeatCount,
 		node.NodeID,
 		node.NodeID,
+		node.PayoutAddress,
 		relayPrimary,
 		node.NodeID,
 		node.EcosystemPoints,

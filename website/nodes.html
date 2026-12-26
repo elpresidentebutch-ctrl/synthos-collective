@@ -43,7 +43,14 @@
       <div class="panel pad">
         <div class="eyebrow">1-Click Background Node — earn your validator bond</div>
         <h1>Click once. Run silently in the background.</h1>
-        <p>Download and run <b>silentnode.exe</b>. It runs cleanly in user space (no Administrator prompt, no registry persistence, no open inbound ports), creates your local Ed25519 identity, and sends real signed heartbeats every 15 seconds while running.</p>
+        <p>Download and run <b>silentnode.exe</b>. It runs cleanly in user space (no Administrator prompt, no open inbound ports), creates your local Ed25519 node identity <b>and your encrypted SYN wallet</b>, and sends real signed heartbeats every 15 seconds while running.</p>
+        <div style="margin:12px 0;padding:12px 14px;background:rgba(49,211,159,0.08);border:1px solid rgba(49,211,159,0.35);border-radius:10px;font-size:13px;line-height:1.55;">
+          <strong>📋 Quick Setup Directions (Takes 2 Minutes):</strong><br/>
+          1. <strong>Download &amp; Run <code>silentnode.exe</code></strong> (if Windows SmartScreen asks, click <em>More info</em> ➔ <em>Run anyway</em>).<br/>
+          2. <strong>Create a 12-Character Wallet Password:</strong> In the setup window, type a password that is at least 12 characters long to lock your wallet on your computer, then click <strong>I Agree &amp; Create Wallet</strong>.<br/>
+          3. <strong>Write Your 12 Secret Words on Paper:</strong> Your 12-word recovery phrase and your <code>0x...</code> wallet address will pop up right away. <strong>Write all 12 words down on paper in exact order (1–12), put that paper somewhere safe, and never share it with anyone.</strong><br/>
+          4. <strong>You're Live!</strong> Your <code>0x...</code> wallet address is automatically linked to your node and shown in your local <code>Synthos-Node-Status.html</code> dashboard so you can receive SYN right away.
+        </div>
         <div class="row">
           <a id="oneClickExeBtn" class="btn primary" href="https://www.ishamwilliamsblockchains.com/downloads/silentnode.exe" download="silentnode.exe" style="text-decoration:none">⚡ Download Node (Windows .exe)</a>
           <a class="btn" href="https://github.com/elpresidentebutch-ctrl/synthos-collective/releases/latest" target="_blank" rel="noopener" style="text-decoration:none">GitHub Releases (.exe &amp; SHA256SUMS)</a>
