@@ -60,9 +60,22 @@ go run . -comet-rpc https://rpc.ishamwilliamsblockchains.com
 
 ## Current Status & Grant Scope
 
-- **Implemented in this starter repo:**
-  - Cairo 2 `SynthosAnchor` contract & `snforge` test suite.
-  - Zero-dependency Go CometBFT header reader, `u256` calldata encoder, and Starknet JSON-RPC connectivity check (`go test` verified).
-- **Planned under Milestone 1 (Starknet Sepolia):**
-  - Compile, test, and deploy `SynthosAnchor` to Starknet Sepolia via `scarb` / `starkli`.
-  - Add automated transaction signing and account-abstraction session-key relay in `relayer/`.
+_Last updated: December 28, 2026_
+
+### Done
+- ✅ **Contract builds:** `SynthosAnchor` compiles to Sierra + CASM with `scarb build` (Scarb 2.22.0, Cairo 2.22.0).
+- ✅ **Contract tests pass: 5 / 5** with `snforge test` (Starknet Foundry 0.65.0). The suite covers:
+  - anchoring a block (happy path)
+  - rejecting a non-increasing height
+  - rejecting a zero hash
+  - rejecting calls from anyone but the relayer
+  - letting only the owner change the relayer
+- ✅ **Go relayer tests pass** with `go test ./...` (`/status` reader, `u256` limb splitter, calldata encoder).
+- 📄 Full output, tool versions and source fingerprints: [`TEST_RESULTS.md`](TEST_RESULTS.md).
+
+### Next milestones (not yet done)
+1. **Milestone 1: Starknet Sepolia testnet.** Declare and deploy `SynthosAnchor` to Sepolia, and publish the contract address and Voyager link here.
+2. **Milestone 2: Live anchoring.** Add transaction signing to `relayer/` and anchor real `synthos-mainnet-1` block heights, block hashes and `app_hash` values to the Sepolia contract on a fixed schedule.
+3. **Milestone 3: Independent verification.** Document how anyone can check a SYNTHOS block against its Starknet anchor, then move to Starknet mainnet.
+
+SYNTHOS already anchors hourly block fingerprints to Base mainnet (see the main [README](../README.md)); this contract brings the same pattern to Starknet.
