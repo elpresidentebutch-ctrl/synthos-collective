@@ -1,0 +1,49 @@
+name: Starknet Anchor
+
+on:
+  push:
+    paths:
+      - "starknet-anchor/**"
+      - ".github/workflows/starknet-anchor.yml"
+  pull_request:
+    paths:
+      - "starknet-anchor/**"
+      - ".github/workflows/starknet-anchor.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cairo-contract:
+    name: Build & test Cairo contract (scarb + snforge)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: starknet-anchor
+    steps:
+      - uses: actions/checkout@v4
+      - uses: software-mansion/setup-scarb@v1
+      - uses: foundry-rs/setup-snfoundry@v5
+      - name: Scarb version
+        run: scarb --version && snforge --version
+      - name: Build contract (Sierra + CASM)
+        run: scarb build
+      - name: Run snforge tests
+        run: snforge test
+
+  go-relayer:
+    name: Test Go relayer
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: starknet-anchor/relayer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: starknet-anchor/relayer/go.mod
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -v ./...
