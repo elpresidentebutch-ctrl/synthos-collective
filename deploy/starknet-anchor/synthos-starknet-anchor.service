@@ -1,0 +1,20 @@
+[Unit]
+Description=Anchor the latest SYNTHOS block on Starknet (SynthosAnchor)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=synthos-anchor
+Group=synthos-anchor
+Environment=HOME=/var/lib/synthos-starknet
+EnvironmentFile=-/etc/synthos-starknet/anchor.env
+ExecStart=/opt/synthos-starknet/bin/synthos-starknet-anchor.sh
+TimeoutStartSec=600
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/synthos-starknet
+ReadOnlyPaths=/etc/synthos-starknet
