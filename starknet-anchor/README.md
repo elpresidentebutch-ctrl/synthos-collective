@@ -60,7 +60,7 @@ go run . -comet-rpc https://rpc.ishamwilliamsblockchains.com
 
 ## Current Status & Grant Scope
 
-_Last updated: December 28, 2026_
+_Last updated: December 28, 2026 (Sepolia deployment)_
 
 ### Done
 - ✅ **Contract builds:** `SynthosAnchor` compiles to Sierra + CASM with `scarb build` (Scarb 2.22.0, Cairo 2.22.0).
@@ -72,10 +72,11 @@ _Last updated: December 28, 2026_
   - letting only the owner change the relayer
 - ✅ **Go relayer tests pass** with `go test ./...` (`/status` reader, `u256` limb splitter, calldata encoder).
 - 📄 Full output, tool versions and source fingerprints: [`TEST_RESULTS.md`](TEST_RESULTS.md).
+- ✅ **Deployed to Starknet Sepolia testnet:** [`0x0197db76…1858c1`](https://sepolia.voyager.online/contract/0x0197db76784d8b0be9321d31d0ea7aeebdab74cd68307ba9b5c33ecf3b1858c1). Details in [`SEPOLIA_DEPLOYMENT.md`](SEPOLIA_DEPLOYMENT.md).
+- ✅ **First real SYNTHOS blocks anchored:** `synthos-mainnet-1` heights 679,610, 679,612 and 679,617 are stored on the Sepolia contract (submitted manually with `sncast`).
 
 ### Next milestones (not yet done)
-1. **Milestone 1: Starknet Sepolia testnet.** Declare and deploy `SynthosAnchor` to Sepolia, and publish the contract address and Voyager link here.
-2. **Milestone 2: Live anchoring.** Add transaction signing to `relayer/` and anchor real `synthos-mainnet-1` block heights, block hashes and `app_hash` values to the Sepolia contract on a fixed schedule.
-3. **Milestone 3: Independent verification.** Document how anyone can check a SYNTHOS block against its Starknet anchor, then move to Starknet mainnet.
+1. **Milestone 2: Automated anchoring.** Add transaction signing to `relayer/`, teach it to read the SYNTHOS `/status` format (`height`, `tip`, `state_root`), and anchor new blocks on a fixed schedule.
+2. **Milestone 3: Independent verification.** Document how anyone can check a SYNTHOS block against its Starknet anchor, verify the contract source on Voyager, then move to Starknet mainnet.
 
 SYNTHOS already anchors hourly block fingerprints to Base mainnet (see the main [README](../README.md)); this contract brings the same pattern to Starknet.
