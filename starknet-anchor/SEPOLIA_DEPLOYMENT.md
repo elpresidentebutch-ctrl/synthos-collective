@@ -24,10 +24,9 @@ Each row is a real `synthos-mainnet-1` block, read from the public SYNTHOS endpo
 | 679,610 | `0x5d3f8468…89a4c3` | `0xa984c779…569785` | [0x0462a407…](https://sepolia.voyager.online/tx/0x0462a407d1243409b3221d8ae587ffddd663014bcd9d1cd400ded9e9baa75d09) |
 | 679,612 | `0x6b85e935…370af2` | `0x9c3d8c29…48e042` | [0x067ffce1…](https://sepolia.voyager.online/tx/0x067ffce1268a116b563b9f78f7f76cd781a7aee1ee430df3079c6c3947d350d9) |
 | 679,617 | `0x1feac866…65df8a` | `0xbab8d472…571dc0` | [0x0540896b…](https://sepolia.voyager.online/tx/0x0540896b151c9bb29bc9e2a298be07c2529869112edaa0ab1870687433221630) |
+| 679,720 | `0x… (automated)` | `0x… (automated)` | [0x062f5a17…](https://sepolia.voyager.online/tx/0x062f5a172a78fc6236d7e81e2ad75b506a4f49c6ced9f8010686d5c3a87a94a9) |
 
-After these three calls the contract reports `anchor_count = 3` and `latest_height = 679617`.
-
-These anchors were submitted manually with `sncast invoke`. Automating them in `relayer/` is Milestone 2.
+The first three anchors were submitted manually with `sncast invoke`. Height 679,720 was the first anchor sent by the automated job in [`deploy/starknet-anchor/`](../deploy/starknet-anchor/) during testing; once that job runs on the SYNTHOS server it will add a new anchor every hour.
 
 ## Check it yourself
 ```bash
