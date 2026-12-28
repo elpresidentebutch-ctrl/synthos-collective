@@ -26,6 +26,11 @@ Status as of October 31, 2026:
 - **Public Website**: `https://www.ishamwilliamsblockchains.com`
 - **Live Explorer**: `https://82-29-54-7.sslip.io`
 
+### Starknet Integration
+- **Starknet Anchor** ([`starknet-anchor/`](starknet-anchor/)): a Cairo 2 contract (`SynthosAnchor`) and Go relayer for anchoring `synthos-mainnet-1` block headers and `app_hash` state commitments on Starknet.
+- **Status:** the contract builds and **all 5 contract tests pass** (Scarb 2.22.0, Starknet Foundry 0.65.0), and the relayer's Go tests pass. See [`starknet-anchor/TEST_RESULTS.md`](starknet-anchor/TEST_RESULTS.md).
+- **Next:** deploy to Starknet Sepolia testnet, then anchor live SYNTHOS blocks. Milestones are listed in the [Starknet Anchor README](starknet-anchor/README.md#current-status--grant-scope).
+
 ### Release Binaries
 Cross-platform binaries are published for Linux (amd64), macOS (arm64, amd64), and Windows (amd64) with SHA256 checksums:
 - `synthos-comet`: The production CometBFT validator node binary (`cometapp/`).
@@ -40,6 +45,7 @@ cmd/                 Runnable Go entrypoints (cloudless-registry, silentnode, br
 internal/            Chain state machine, cryptographic primitives, RPC, storage, and networking
 config/              Genesis specifications and network configuration
 contracts/           Smart contracts (Solidity workspace with Hardhat)
+starknet-anchor/     Starknet Cairo anchor contract (SynthosAnchor) and Go relayer
 website/             Static web pages and assets served by the registry backend
 docs/                Architecture, onboarding, tokenomics, and validator runbooks
 deploy/              Deployment configurations and runbooks
