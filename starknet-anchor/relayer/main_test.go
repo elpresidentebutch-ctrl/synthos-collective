@@ -85,3 +85,46 @@ func TestFetchStarknetChainID(t *testing.T) {
 		t.Errorf("chainID = %q, want 0x534e5f5345504f4c4941", chainID)
 	}
 }
+
+func TestParseSynthosStatus(t *testing.T) {
+	sample := `{
+		"chain_id": "synthos-mainnet-1",
+		"engine": "cometbft",
+		"height": 679617,
+		"tip": "0x1feac866ba82dec2dabf66d45456779520daecad04dcc2b8b941f8f11465df8a",
+		"state_root": "0xbab8d4725efca8838f7b4258c82c27e8ae3ea1999955220b13e81ec8df571dc0",
+		"latest_block_time": "2026-12-28T23:13:21Z"
+	}`
+	anchor, err := ParseStatus([]byte(sample))
+	if err != nil {
+		t.Fatalf("ParseStatus(SYNTHOS) failed: %v", err)
+	}
+	if anchor.ChainID != "synthos-mainnet-1" || anchor.Height != 679617 || anchor.BlockTime != 1798499601 {
+		t.Fatalf("unexpected anchor: %+v", anchor)
+	}
+	want := "679617, 0x1feac866ba82dec2dabf66d45456779520daecad04dcc2b8b941f8f11465df8a_u256, 0xbab8d4725efca8838f7b4258c82c27e8ae3ea1999955220b13e81ec8df571dc0_u256, 1798499601"
+	if got := SncastArgs(anchor); got != want {
+		t.Errorf("SncastArgs =\n %s\nwant\n %s", got, want)
+	}
+}
+
+func TestParseStatusStillAcceptsCometBFT(t *testing.T) {
+	sample := `{"result":{"node_info":{"network":"synthos-mainnet-1"},"sync_info":{"latest_block_hash":"1111111111111111111111111111111111111111111111111111111111111111","latest_app_hash":"2222222222222222222222222222222222222222222222222222222222222222","latest_block_height":"10","latest_block_time":"2026-11-19T20:00:00Z"}}}`
+	anchor, err := ParseStatus([]byte(sample))
+	if err != nil || anchor.Height != 10 {
+		t.Fatalf("ParseStatus(CometBFT) = %+v, %v", anchor, err)
+	}
+}
+
+func TestParseSynthosStatusRejectsBadInput(t *testing.T) {
+	cases := map[string]string{
+		"zero height": `{"chain_id":"synthos-mainnet-1","height":0,"tip":"0x1feac866ba82dec2dabf66d45456779520daecad04dcc2b8b941f8f11465df8a","state_root":"0xbab8d4725efca8838f7b4258c82c27e8ae3ea1999955220b13e81ec8df571dc0","latest_block_time":"2026-12-28T23:13:21Z"}`,
+		"short tip":   `{"chain_id":"synthos-mainnet-1","height":5,"tip":"0x1234","state_root":"0xbab8d4725efca8838f7b4258c82c27e8ae3ea1999955220b13e81ec8df571dc0","latest_block_time":"2026-12-28T23:13:21Z"}`,
+		"bad time":    `{"chain_id":"synthos-mainnet-1","height":5,"tip":"0x1feac866ba82dec2dabf66d45456779520daecad04dcc2b8b941f8f11465df8a","state_root":"0xbab8d4725efca8838f7b4258c82c27e8ae3ea1999955220b13e81ec8df571dc0","latest_block_time":"yesterday"}`,
+	}
+	for name, sample := range cases {
+		if _, err := ParseStatus([]byte(sample)); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
