@@ -29,7 +29,8 @@ Status as of October 31, 2026:
 ### Starknet Integration
 - **Starknet Anchor** ([`starknet-anchor/`](starknet-anchor/)): a Cairo 2 contract (`SynthosAnchor`) and Go relayer for anchoring `synthos-mainnet-1` block headers and `app_hash` state commitments on Starknet.
 - **Status:** the contract builds and **all 5 contract tests pass** (Scarb 2.22.0, Starknet Foundry 0.65.0), and the relayer's Go tests pass. See [`starknet-anchor/TEST_RESULTS.md`](starknet-anchor/TEST_RESULTS.md).
-- **Next:** deploy to Starknet Sepolia testnet, then anchor live SYNTHOS blocks. Milestones are listed in the [Starknet Anchor README](starknet-anchor/README.md#current-status--grant-scope).
+- **Live on Starknet Sepolia testnet:** contract [`0x0197db76…1858c1`](https://sepolia.voyager.online/contract/0x0197db76784d8b0be9321d31d0ea7aeebdab74cd68307ba9b5c33ecf3b1858c1), with the first real `synthos-mainnet-1` blocks anchored. See [`starknet-anchor/SEPOLIA_DEPLOYMENT.md`](starknet-anchor/SEPOLIA_DEPLOYMENT.md).
+- **Next:** automate anchoring in the relayer, then move to Starknet mainnet. Milestones are listed in the [Starknet Anchor README](starknet-anchor/README.md#current-status--grant-scope).
 
 ### Release Binaries
 Cross-platform binaries are published for Linux (amd64), macOS (arm64, amd64), and Windows (amd64) with SHA256 checksums:
