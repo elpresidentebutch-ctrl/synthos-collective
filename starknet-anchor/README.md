@@ -73,12 +73,12 @@ _Last updated: December 28, 2026 (Sepolia deployment)_
 - ✅ **Go relayer tests pass** with `go test ./...` (`/status` reader, `u256` limb splitter, calldata encoder).
 - 📄 Full output, tool versions and source fingerprints: [`TEST_RESULTS.md`](TEST_RESULTS.md).
 - ✅ **Deployed to Starknet Sepolia testnet:** [`0x0197db76…1858c1`](https://sepolia.voyager.online/contract/0x0197db76784d8b0be9321d31d0ea7aeebdab74cd68307ba9b5c33ecf3b1858c1). Details in [`SEPOLIA_DEPLOYMENT.md`](SEPOLIA_DEPLOYMENT.md).
-- ✅ **First real SYNTHOS blocks anchored:** `synthos-mainnet-1` heights 679,610, 679,612 and 679,617 are stored on the Sepolia contract (submitted manually with `sncast`).
-
-- ✅ **Automated anchoring built and tested:** the relayer now reads the SYNTHOS `/status` format, and an hourly server job ([`deploy/starknet-anchor/`](../deploy/starknet-anchor/)) anchors each new block with `sncast`. A test run anchored SYNTHOS height 679,720 automatically.
+- ✅ **Contract source verified on Voyager:** the deployed class matches `src/lib.cairo` in this repo.
+- ✅ **First real SYNTHOS blocks anchored:** `synthos-mainnet-1` heights 679,610, 679,612 and 679,617 were stored on the Sepolia contract manually with `sncast`.
+- ✅ **Automated hourly anchoring is live:** the relayer reads the SYNTHOS `/status` format, and an hourly job on the SYNTHOS server ([`deploy/starknet-anchor/`](../deploy/starknet-anchor/)) anchors each new block with `sncast`. Running since Dec 29, 2026 (first server anchor: height 679,884).
 
 ### Next milestones (not yet done)
-1. **Milestone 2 (finish): Run it on the SYNTHOS server** with the hourly timer, so anchoring continues on its own.
-2. **Milestone 3: Independent verification.** Document how anyone can check a SYNTHOS block against its Starknet anchor, verify the contract source on Voyager, then move to Starknet mainnet.
+1. **Independent verification guide:** document step by step how anyone can check a SYNTHOS block against its Starknet anchor.
+2. **Starknet mainnet:** deploy `SynthosAnchor` to mainnet and point the hourly job at it.
 
 SYNTHOS already anchors hourly block fingerprints to Base mainnet (see the main [README](../README.md)); this contract brings the same pattern to Starknet.
