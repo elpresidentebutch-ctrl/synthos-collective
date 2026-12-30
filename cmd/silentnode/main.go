@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -49,6 +50,7 @@ var cliPrintKey bool
 var cliDaemon bool
 var cliForeground bool
 var cliUninstall bool
+var cliRestoreWallet bool
 var cliPayoutAddress string
 
 type nodeKey struct {
@@ -107,12 +109,20 @@ func main() {
 	flag.BoolVar(&cliDaemon, "daemon", false, "run as detached background daemon")
 	flag.BoolVar(&cliForeground, "foreground", false, "run directly in the current foreground process")
 	flag.BoolVar(&cliUninstall, "uninstall", false, "remove auto-start and Windows uninstall registration")
+	flag.BoolVar(&cliRestoreWallet, "restore-wallet", false, "restore encrypted SYN wallet from a 12-word phrase and set a new password")
 	flag.StringVar(&cliPayoutAddress, "payout", "", "optional payout wallet address (0x...)")
 	flag.Parse()
 
 	if cliUninstall {
 		if err := uninstallNode(); err != nil {
 			log.Fatalf("uninstall error: %v", err)
+		}
+		return
+	}
+
+	if cliRestoreWallet {
+		if err := runRestoreWalletCLI(); err != nil {
+			log.Fatalf("restore wallet error: %v", err)
 		}
 		return
 	}
@@ -127,7 +137,7 @@ func main() {
 		cliNodeID = os.Getenv("SYNTHOS_NODE_ID")
 	}
 
-	key, privateKey, created, newMnemonic, recoveryFile, err := loadOrCreateNodeKey()
+	key, privateKey, created, newMnemonic, err := loadOrCreateNodeKey()
 	if err != nil {
 		log.Fatalf("node key error: %v", err)
 	}
@@ -137,7 +147,7 @@ func main() {
 		createdTime = time.Now().UTC()
 	}
 
-	printIdentity(key, createdTime, created, newMnemonic, recoveryFile)
+	printIdentity(key, createdTime, created, newMnemonic)
 	if cliPrintKey {
 		return
 	}
@@ -171,7 +181,7 @@ func main() {
 
 	log.Printf("SYNTHOS Validator Node started: %s (PID %d)", node.NodeID, node.PID)
 	log.Printf("Role: node candidate proving uptime with signed heartbeats (outbound-only, no open ports)")
-	log.Printf("Validation engine: active (processes network block proposals & casts signed votes)")
+	log.Printf("Uptime node: verifies the chain tip and proves uptime.")
 	log.Printf("Relay cluster: %s", strings.Join(relayURLs, ", "))
 	log.Printf("Status: %s", node.ValidatorStatus)
 
@@ -271,63 +281,106 @@ func setupDaemonLogging() {
 	}
 }
 
-func walletRecoveryPath() string {
-	return filepath.Join(filepath.Dir(keyPath()), "wallet-recovery-words.txt")
-}
-
 // ensureNodeWallet generates a 12-word BIP-39 SYN wallet if the node does not
-// already have a PayoutAddress configured, and writes a one-time recovery sheet.
-func ensureNodeWallet(key *nodeKey) (bool, string, string, error) {
+// already have a PayoutAddress configured. The 12 words are returned for
+// one-time on-screen display and are never written to disk in plaintext.
+func ensureNodeWallet(key *nodeKey) (bool, string, error) {
 	if key.PayoutAddress != "" {
-		return false, "", "", nil
+		return false, "", nil
 	}
 	mnemonic, err := wallet.NewMnemonic(12)
 	if err != nil {
-		return false, "", "", fmt.Errorf("generate 12-word mnemonic: %w", err)
+		return false, "", fmt.Errorf("generate 12-word mnemonic: %w", err)
 	}
 	w, err := wallet.FromMnemonic(mnemonic, "")
 	if err != nil {
-		return false, "", "", fmt.Errorf("derive wallet from mnemonic: %w", err)
+		return false, "", fmt.Errorf("derive wallet from mnemonic: %w", err)
 	}
 	addr, err := w.Address()
 	if err != nil {
-		return false, "", "", fmt.Errorf("wallet address: %w", err)
+		return false, "", fmt.Errorf("wallet address: %w", err)
 	}
 	key.PayoutAddress = string(addr)
-
-	recPath := walletRecoveryPath()
-	_ = os.MkdirAll(filepath.Dir(recPath), 0o700)
-	words := strings.Fields(mnemonic)
-	var b strings.Builder
-	b.WriteString("SYNTHOS Collective(TM) - NODE WALLET RECOVERY SHEET\n")
-	b.WriteString("===================================================\n")
-	b.WriteString(fmt.Sprintf("Your Public Wallet Address (safe to share): %s\n\n", key.PayoutAddress))
-	b.WriteString("YOUR 12 SECRET RECOVERY WORDS:\n")
-	b.WriteString("Write these 12 words down on paper in exact order (1-12).\n")
-	b.WriteString("Put that paper somewhere safe and DO NOT lose it.\n")
-	b.WriteString("NEVER share these 12 words with anyone! Only share your 0x... address.\n\n")
-	for i, word := range words {
-		b.WriteString(fmt.Sprintf("%2d. %s\n", i+1, word))
-	}
-	b.WriteString("\nOnce you have written these 12 words on paper, delete this file.\n")
-	_ = os.WriteFile(recPath, []byte(b.String()), 0o600)
-
-	return true, mnemonic, recPath, nil
+	return true, mnemonic, nil
 }
 
-func loadOrCreateNodeKey() (nodeKey, ed25519.PrivateKey, bool, string, string, error) {
+// restoreWalletFromMnemonic derives a wallet from a 12-word BIP-39 phrase,
+// saves the encrypted keystore with the new password, and updates payout_address
+// in the local silentnode identity file (if it exists). It never touches
+// priv_validator_key.json, priv_validator_state.json, or any signing keys.
+func restoreWalletFromMnemonic(mnemonic, password, keystorePath, nodeKeyPath string) (string, error) {
+	cleanPhrase := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(mnemonic))), " ")
+	if len(strings.Fields(cleanPhrase)) < 12 {
+		return "", fmt.Errorf("please enter a valid 12-word recovery phrase")
+	}
+	pass := strings.TrimSpace(password)
+	if len(pass) < 12 {
+		return "", fmt.Errorf("new wallet password must be at least 12 characters")
+	}
+	w, err := wallet.FromMnemonic(cleanPhrase, "")
+	if err != nil {
+		return "", fmt.Errorf("invalid recovery phrase: %w", err)
+	}
+	addr, err := w.Address()
+	if err != nil {
+		return "", fmt.Errorf("wallet address: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(keystorePath), 0o700); err != nil {
+		return "", fmt.Errorf("create wallet directory: %w", err)
+	}
+	if err := w.SaveKeystore(keystorePath, pass); err != nil {
+		return "", fmt.Errorf("save encrypted keystore: %w", err)
+	}
+	if nodeKeyPath != "" {
+		if body, readErr := os.ReadFile(nodeKeyPath); readErr == nil {
+			var nk nodeKey
+			if json.Unmarshal(body, &nk) == nil {
+				nk.PayoutAddress = string(addr)
+				if updated, mErr := json.MarshalIndent(nk, "", "  "); mErr == nil {
+					_ = os.WriteFile(nodeKeyPath, updated, 0o600)
+				}
+			}
+		}
+	}
+	return string(addr), nil
+}
+
+func runRestoreWalletCLI() error {
+	reader := bufio.NewReader(os.Stdin)
+	fmt.Println("SYNTHOS Collective™ — Restore Wallet from 12 Words")
+	fmt.Println("Never type your 12 words into any website or email, including this one. Only enter them in the SYNTHOS node app on your own computer.")
+	fmt.Print("\nEnter your 12 recovery words (separated by spaces): ")
+	phrase, err := reader.ReadString('\n')
+	if err != nil && strings.TrimSpace(phrase) == "" {
+		return fmt.Errorf("read recovery phrase: %w", err)
+	}
+	fmt.Print("Enter a new wallet password (at least 12 characters): ")
+	pass, err := reader.ReadString('\n')
+	if err != nil && strings.TrimSpace(pass) == "" {
+		return fmt.Errorf("read password: %w", err)
+	}
+	keystorePath := filepath.Join(appDir(), "wallet.keystore.json")
+	addr, err := restoreWalletFromMnemonic(phrase, pass, keystorePath, keyPath())
+	if err != nil {
+		return err
+	}
+	fmt.Printf("\nWallet restored!\nAddress: %s\nEncrypted keystore saved to: %s\n", addr, keystorePath)
+	return nil
+}
+
+func loadOrCreateNodeKey() (nodeKey, ed25519.PrivateKey, bool, string, error) {
 	path := keyPath()
 	if body, err := os.ReadFile(path); err == nil {
 		var key nodeKey
 		if err := json.Unmarshal(body, &key); err != nil {
-			return nodeKey{}, nil, false, "", "", err
+			return nodeKey{}, nil, false, "", err
 		}
 		privateKey, err := privateKeyFromHex(key.PrivateKey)
 		if err != nil {
-			return nodeKey{}, nil, false, "", "", err
+			return nodeKey{}, nil, false, "", err
 		}
 		if key.NodeID == "" || key.PublicKey == "" {
-			return nodeKey{}, nil, false, "", "", fmt.Errorf("stored key is missing node_id or public_key")
+			return nodeKey{}, nil, false, "", fmt.Errorf("stored key is missing node_id or public_key")
 		}
 		if cliNodeID != "" {
 			key.NodeID = cliNodeID
@@ -337,20 +390,20 @@ func loadOrCreateNodeKey() (nodeKey, ed25519.PrivateKey, bool, string, string, e
 			key.PayoutAddress = cliPayoutAddress
 			dirty = true
 		}
-		walletCreated, mnemonic, recPath, wErr := ensureNodeWallet(&key)
+		walletCreated, mnemonic, wErr := ensureNodeWallet(&key)
 		if wErr != nil {
-			return nodeKey{}, nil, false, "", "", wErr
+			return nodeKey{}, nil, false, "", wErr
 		}
 		if dirty || walletCreated {
 			body, _ := json.MarshalIndent(key, "", "  ")
 			_ = os.WriteFile(path, body, 0o600)
 		}
-		return key, privateKey, false, mnemonic, recPath, nil
+		return key, privateKey, false, mnemonic, nil
 	}
 
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return nodeKey{}, nil, false, "", "", err
+		return nodeKey{}, nil, false, "", err
 	}
 	nodeID := cliNodeID
 	if nodeID == "" {
@@ -365,21 +418,21 @@ func loadOrCreateNodeKey() (nodeKey, ed25519.PrivateKey, bool, string, string, e
 		Format:        "synthos-validating-ed25519-v1",
 		PayoutAddress: cliPayoutAddress,
 	}
-	_, mnemonic, recPath, wErr := ensureNodeWallet(&key)
+	_, mnemonic, wErr := ensureNodeWallet(&key)
 	if wErr != nil {
-		return nodeKey{}, nil, false, "", "", wErr
+		return nodeKey{}, nil, false, "", wErr
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nodeKey{}, nil, false, "", "", err
+		return nodeKey{}, nil, false, "", err
 	}
 	body, _ := json.MarshalIndent(key, "", "  ")
 	if err := os.WriteFile(path, body, 0o600); err != nil {
-		return nodeKey{}, nil, false, "", "", err
+		return nodeKey{}, nil, false, "", err
 	}
-	return key, privateKey, true, mnemonic, recPath, nil
+	return key, privateKey, true, mnemonic, nil
 }
 
-func printIdentity(key nodeKey, createdAt time.Time, created bool, newMnemonic string, recoveryFile string) {
+func printIdentity(key nodeKey, createdAt time.Time, created bool, newMnemonic string) {
 	elapsed := time.Since(createdAt)
 	days := elapsed.Hours() / 24.0
 	mult := streakMultiplierForDays(days)
@@ -412,13 +465,10 @@ func printIdentity(key nodeKey, createdAt time.Time, created bool, newMnemonic s
 				fmt.Println()
 			}
 		}
-		if recoveryFile != "" {
-			fmt.Printf("   Recovery Sheet: %s (delete after writing on paper)\n", recoveryFile)
-		}
 		fmt.Println("========================================================================")
 	}
 	fmt.Println("   • Runs silently in background with ZERO open inbound ports.")
-	fmt.Println("   • Actively receives, verifies, and signs network block proposals.")
+	fmt.Println("   • Uptime node: verifies the chain tip and proves uptime.")
 	fmt.Println("   • Approved operators: 10,000 SYN after 30 days of verified uptime, then 5,000 SYN a month.")
 	fmt.Println("   • Points streaks (points only, not SYN): 7-day (1.5x), 14-day (2.0x), 21-day (2.5x), 30-day (3.0x).")
 	fmt.Println("   • ANTI-FARMING: Only 1 paid node per household internet connection.")

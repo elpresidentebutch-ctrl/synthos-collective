@@ -127,16 +127,18 @@
 
     <!-- TABS -->
     <div id="setupTabs" class="tab-strip">
-      <button id="tabCreate" class="tab-btn active" onclick="switchSetupTab('create')">New Seed Phrase</button>
-      <button id="tabRestore" class="tab-btn" onclick="switchSetupTab('restore')">Restore Phrase</button>
+      <button id="tabCreate" class="tab-btn active" onclick="switchSetupTab('create')">Create New Wallet</button>
       <button id="tabUnlock" class="tab-btn" style="display:none" onclick="switchSetupTab('unlock')">Unlock Vault</button>
     </div>
 
     <!-- TAB 1: CREATE NEW WALLET -->
     <div id="viewCreate" style="display:flex;flex-direction:column;gap:12px">
       <p class="sub-note" style="margin:0">
-        Generate a cryptographic BIP-39 recovery phrase. Standard wallets use <strong>12 words</strong> (mobile standard) or <strong>24 words</strong> (ledger/high security). <strong>15 words</strong> are also supported.
+        Generate a cryptographic BIP-39 recovery phrase on this device. Standard wallets use <strong>12 words</strong> (mobile standard) or <strong>24 words</strong> (ledger/high security). <strong>15 words</strong> are also supported.
       </p>
+      <div class="banner banner-info">
+        <strong>Security notice:</strong> Never type your 12 words into any website or email, including this one. Only enter them in the SYNTHOS node app on your own computer.
+      </div>
 
       <div class="form-group">
         <label class="form-label">Seed Phrase Length</label>
@@ -158,7 +160,8 @@
       <div id="seedPhraseBox" style="display:none;flex-direction:column;gap:10px;margin-top:6px">
         <div class="banner banner-success">
           <strong>⚠️ Secret Recovery Phrase Generated!</strong><br />
-          Write down these words in exact order. Store them offline. Never share them with anyone.
+          Write down these words in exact order. Store them offline. Never share them with anyone.<br />
+          <strong>Never type your 12 words into any website or email, including this one. Only enter them in the SYNTHOS node app on your own computer.</strong>
         </div>
 
         <div id="seedGrid" class="seed-grid"></div>
@@ -168,26 +171,7 @@
       </div>
     </div>
 
-    <!-- TAB 2: RESTORE FROM SEED PHRASE -->
-    <div id="viewRestore" style="display:none;flex-direction:column;gap:12px">
-      <p class="sub-note" style="margin:0">
-        Restore your SYNTHOS L1 address from an existing 12, 15, or 24-word BIP-39 seed phrase.
-      </p>
-
-      <div class="form-group">
-        <label class="form-label">Recovery Seed Phrase</label>
-        <textarea id="inputRestorePhrase" class="form-input mono" style="min-height:76px;font-size:0.9rem" placeholder="word1 word2 word3 ..."></textarea>
-      </div>
-
-      <div class="form-group">
-        <label class="form-label">New Vault Password</label>
-        <input id="inputRestorePass" type="password" class="form-input" placeholder="Password to protect on this device" autocomplete="new-password" />
-      </div>
-
-      <button class="btn btn-primary" onclick="handleRestoreWallet()">Restore Wallet & Save to Device</button>
-    </div>
-
-    <!-- TAB 3: UNLOCK EXISTING VAULT -->
+    <!-- TAB 2: UNLOCK EXISTING VAULT -->
     <div id="viewUnlock" style="display:none;flex-direction:column;gap:12px">
       <div class="banner banner-info">
         <strong>🔒 Wallet Vault Detected on This Device</strong><br />
@@ -200,6 +184,15 @@
       </div>
 
       <button class="btn btn-primary" onclick="handleUnlockVault()">Unlock Wallet</button>
+      <div style="text-align:center">
+        <a href="javascript:void(0)" onclick="toggleForgotPassword()" style="font-size:0.88rem">Forgot password?</a>
+      </div>
+      <div id="forgotPasswordBox" class="banner banner-info" style="display:none;flex-direction:column;gap:10px;word-break:normal">
+        <div>
+          Your password only locks your wallet on this device. SYNTHOS never stores your password or your 12 words, so we can't reset them by email. To set a new password, open the SYNTHOS node app on your computer, choose Restore Wallet, and enter your 12 words there.
+        </div>
+        <a href="/nodes.html" class="btn btn-primary" style="text-align:center">Download SYNTHOS Node App</a>
+      </div>
       <button class="btn btn-danger" style="margin-top:4px" onclick="handleResetVault()">Forget / Reset This Wallet</button>
     </div>
 
@@ -321,13 +314,19 @@
 
   function switchSetupTab(tab) {
     document.getElementById("tabCreate").className = "tab-btn " + (tab === "create" ? "active" : "");
-    document.getElementById("tabRestore").className = "tab-btn " + (tab === "restore" ? "active" : "");
     document.getElementById("tabUnlock").className = "tab-btn " + (tab === "unlock" ? "active" : "");
 
     document.getElementById("viewCreate").style.display = tab === "create" ? "flex" : "none";
-    document.getElementById("viewRestore").style.display = tab === "restore" ? "flex" : "none";
     document.getElementById("viewUnlock").style.display = tab === "unlock" ? "flex" : "none";
+    const forgotBox = document.getElementById("forgotPasswordBox");
+    if (forgotBox) forgotBox.style.display = "none";
     hideMsg("setupMsg");
+  }
+
+  function toggleForgotPassword() {
+    const el = document.getElementById("forgotPasswordBox");
+    if (!el) return;
+    el.style.display = el.style.display === "none" ? "flex" : "none";
   }
 
   function showMsg(id, type, html) {
@@ -377,33 +376,6 @@
   function confirmSeedSaved() {
     document.getElementById("seedPhraseBox").style.display = "none";
     unlockDashboard();
-  }
-
-  // Restore Wallet from Phrase
-  async function handleRestoreWallet() {
-    const phrase = document.getElementById("inputRestorePhrase").value.trim();
-    const pass = document.getElementById("inputRestorePass").value;
-
-    if (!phrase) {
-      showMsg("setupMsg", "error", "Please paste your seed phrase.");
-      return;
-    }
-    if (!pass || pass.length < 12) {
-      showMsg("setupMsg", "error", "Please set a password of at least 12 characters. It protects your seed phrase on this device.");
-      return;
-    }
-
-    try {
-      const wallet = await window.SynthosTx.fromMnemonic(phrase);
-      const vaultJSON = await window.SynthosTx.encryptVault(wallet, pass);
-      localStorage.setItem(STORAGE_KEY, vaultJSON);
-
-      activeWallet = wallet;
-      unlockDashboard();
-      showMsg("setupMsg", "success", "Wallet restored successfully!");
-    } catch (e) {
-      showMsg("setupMsg", "error", "Invalid recovery phrase: " + e.message);
-    }
   }
 
   // Unlock Existing Vault
@@ -516,7 +488,7 @@
   function copySeedPhrase() {
     if (!activeWallet || !activeWallet.mnemonic) return;
     navigator.clipboard.writeText(activeWallet.mnemonic);
-    alert("Seed phrase copied to clipboard! Store it securely offline.");
+    alert("Seed phrase copied to clipboard! Never type your 12 words into any website or email, including this one. Only enter them in the SYNTHOS node app on your own computer.");
   }
 
   function copyActiveAddress() {
@@ -530,7 +502,7 @@
       alert("No mnemonic phrase in memory for this session.");
       return;
     }
-    prompt("Your Secret Recovery Phrase (Keep offline):", activeWallet.mnemonic);
+    prompt("Your Secret Recovery Phrase — Never type your 12 words into any website or email, including this one. Only enter them in the SYNTHOS node app on your own computer:", activeWallet.mnemonic);
   }
 
   function exportKeystoreFile() {

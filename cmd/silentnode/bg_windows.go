@@ -59,6 +59,13 @@ const (
 	idBtnAgree       = 202
 	idBtnCancel      = 203
 	idEditWalletPass = 204
+	idBtnRestore     = 205
+	idEditPhrase     = 206
+	idEditNewPass    = 207
+	idBtnDoRestore   = 208
+	idBtnCancelRest  = 209
+	esMultiline      = 0x0004
+	esAutoVScroll    = 0x0040
 )
 
 var (
@@ -144,6 +151,9 @@ var (
 	hwndSetupMain     syscall.Handle
 	hwndSetupCheckbox syscall.Handle
 	hwndSetupPassEdit syscall.Handle
+	hwndRestPhrase    syscall.Handle
+	hwndRestPass      syscall.Handle
+	restoreDoneAddr   string
 )
 
 func u16(s string) *uint16 {
@@ -227,6 +237,7 @@ const (
 	tpmRightAlign  = 0x0008
 	tpmBottomAlign = 0x0020
 	idTrayOpen     = 301
+	idTrayRestore  = 303
 	idTrayExit     = 302
 )
 
@@ -303,6 +314,7 @@ func trayWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintpt
 			menu, _, _ := procCreatePopupMenu.Call()
 			if menu != 0 {
 				procAppendMenuW.Call(menu, mfString, idTrayOpen, uintptr(unsafe.Pointer(u16("Open Node Status"))))
+				procAppendMenuW.Call(menu, mfString, idTrayRestore, uintptr(unsafe.Pointer(u16("Restore Wallet from 12 Words"))))
 				procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 				procAppendMenuW.Call(menu, mfString, idTrayExit, uintptr(unsafe.Pointer(u16("Exit Node"))))
 				var pt pointW
@@ -319,6 +331,8 @@ func trayWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintpt
 			if trayDashPath != "" {
 				openBrowser(trayDashPath)
 			}
+		case idTrayRestore:
+			go openRestoreWalletDialog()
 		case idTrayExit:
 			if trayStopFn != nil {
 				trayStopFn()
@@ -437,34 +451,20 @@ func createFirstRunEncryptedWallet(password string) error {
 	}
 	cliPayoutAddress = string(addr)
 
-	recPath := walletRecoveryPath()
-	_ = os.MkdirAll(filepath.Dir(recPath), 0o700)
 	words := strings.Fields(mnemonic)
-	var b strings.Builder
-	b.WriteString("SYNTHOS Collective(TM) - NODE WALLET RECOVERY SHEET\r\n")
-	b.WriteString("===================================================\r\n")
-	b.WriteString(fmt.Sprintf("Your Public Wallet Address (safe to share): %s\r\n", cliPayoutAddress))
-	b.WriteString(fmt.Sprintf("Encrypted Keystore: %s\r\n\r\n", keystorePath))
-	b.WriteString("YOUR 12 SECRET RECOVERY WORDS:\r\n")
-	b.WriteString("Write these 12 words down on paper in exact order (1-12).\r\n")
-	b.WriteString("Put that paper somewhere safe and DO NOT lose it.\r\n")
-	b.WriteString("NEVER share these 12 words with anyone! Only share your 0x... address.\r\n\r\n")
-	for i, word := range words {
-		b.WriteString(fmt.Sprintf("%2d. %s\r\n", i+1, word))
-	}
-	b.WriteString("\r\nOnce you have written these 12 words on paper, delete this file.\r\n")
-	_ = os.WriteFile(recPath, []byte(b.String()), 0o600)
-
 	var popup strings.Builder
 	popup.WriteString("Your SYNTHOS Collective™ Wallet Is Ready!\r\n\r\n")
 	popup.WriteString("Public Wallet Address (safe to share):\r\n")
 	popup.WriteString(cliPayoutAddress + "\r\n\r\n")
+	popup.WriteString("Encrypted Keystore Saved:\r\n")
+	popup.WriteString(keystorePath + "\r\n\r\n")
 	popup.WriteString("WRITE THESE 12 SECRET WORDS ON PAPER & PUT IT SOMEWHERE SAFE:\r\n")
 	for i, word := range words {
 		popup.WriteString(fmt.Sprintf("%2d. %s\r\n", i+1, word))
 	}
-	popup.WriteString("\r\nNEVER share these 12 words with anyone!\r\n")
-	popup.WriteString("(A temporary copy was also saved to " + recPath + " — delete it after writing on paper.)")
+	popup.WriteString("\r\nShown ONCE on screen only (never saved in plain text on disk).\r\n")
+	popup.WriteString("NEVER share these 12 words with anyone!\r\n")
+	popup.WriteString("Never type your 12 words into any website or email, including this one. Only enter them in the SYNTHOS node app on your own computer.")
 	procMessageBoxW.Call(0, uintptr(unsafe.Pointer(u16(popup.String()))), uintptr(unsafe.Pointer(u16("SYNTHOS Collective™ — Save Your 12 Words"))), mbOK|mbIconInfo)
 	return nil
 }
@@ -506,6 +506,10 @@ func setupWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintp
 		procSendMessageW.Call(chk, wmSetFont, font, 1)
 		procSendMessageW.Call(chk, bmSetCheck, bstChecked, 0)
 
+		bRestore, _, _ := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("BUTTON"))), uintptr(unsafe.Pointer(u16("Restore Wallet"))),
+			wsChild|wsVisible|wsTabStop|bsPushButton, 24, 340, 140, 34, uintptr(hwnd), idBtnRestore, hInst, 0)
+		procSendMessageW.Call(bRestore, wmSetFont, font, 1)
+
 		bAgree, _, _ := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("BUTTON"))), uintptr(unsafe.Pointer(u16("I Agree & Create Wallet"))),
 			wsChild|wsVisible|wsTabStop|bsDefPushButton, 235, 340, 170, 34, uintptr(hwnd), idBtnAgree, hInst, 0)
 		procSendMessageW.Call(bAgree, wmSetFont, font, 1)
@@ -517,6 +521,9 @@ func setupWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintp
 
 	case wmCommand:
 		switch uint16(wParam & 0xffff) {
+		case idBtnRestore:
+			openRestoreWalletDialog()
+			return 0
 		case idBtnAgree:
 			pass := strings.TrimSpace(getWindowText(hwndSetupPassEdit))
 			if len(pass) < 12 {
@@ -541,6 +548,120 @@ func setupWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintp
 
 	case wmDestroy:
 		procPostQuitMessage.Call(0)
+		return 0
+	}
+	ret, _, _ := procDefWindowProcW.Call(uintptr(hwnd), uintptr(msg), wParam, lParam)
+	return ret
+}
+
+func openRestoreWalletDialog() {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	restoreDoneAddr = ""
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	cursor, _, _ := procLoadCursorW.Call(0, idcArrow)
+	className := u16("SynthosRestoreWalletWindow")
+
+	wc := wndClassExW{
+		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		lpfnWndProc:   syscall.NewCallback(restoreWndProc),
+		hInstance:     syscall.Handle(hInst),
+		hCursor:       syscall.Handle(cursor),
+		hbrBackground: syscall.Handle(colorWindow + 1),
+		lpszClassName: className,
+	}
+	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+
+	h, _, _ := procCreateWindowExW.Call(
+		0,
+		uintptr(unsafe.Pointer(className)),
+		uintptr(unsafe.Pointer(u16("SYNTHOS Collective™ — Restore Wallet from 12 Words"))),
+		wsOverlappedWindow&^0x00040000&^0x00010000,
+		260, 180, 520, 340,
+		0, 0, hInst, 0,
+	)
+	if h == 0 {
+		return
+	}
+	procShowWindow.Call(h, swShow)
+	procUpdateWindow.Call(h)
+
+	var m msgW
+	for {
+		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), h, 0, 0)
+		if int32(ret) <= 0 {
+			break
+		}
+		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+		if restoreDoneAddr != "" {
+			break
+		}
+	}
+}
+
+func restoreWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
+	switch msg {
+	case wmCreate:
+		font, _, _ := procGetStockObject.Call(defaultGuiFont)
+		hInst, _, _ := procGetModuleHandleW.Call(0)
+
+		warn := "Never type your 12 words into any website or email, including this one. Only enter them in the SYNTHOS node app on your own computer."
+		lblW, _, _ := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("STATIC"))), uintptr(unsafe.Pointer(u16(warn))),
+			wsChild|wsVisible|ssLeft, 20, 14, 464, 34, uintptr(hwnd), 0, hInst, 0)
+		procSendMessageW.Call(lblW, wmSetFont, font, 1)
+
+		lbl1, _, _ := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("STATIC"))), uintptr(unsafe.Pointer(u16("Enter your 12 recovery words (separated by spaces):"))),
+			wsChild|wsVisible|ssLeft, 20, 56, 464, 20, uintptr(hwnd), 0, hInst, 0)
+		procSendMessageW.Call(lbl1, wmSetFont, font, 1)
+
+		edit1, _, _ := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("EDIT"))), uintptr(unsafe.Pointer(u16(""))),
+			wsChild|wsVisible|wsTabStop|wsBorder|esMultiline|esAutoVScroll, 20, 78, 464, 72, uintptr(hwnd), idEditPhrase, hInst, 0)
+		hwndRestPhrase = syscall.Handle(edit1)
+		procSendMessageW.Call(edit1, wmSetFont, font, 1)
+
+		lbl2, _, _ := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("STATIC"))), uintptr(unsafe.Pointer(u16("New Wallet Password (at least 12 characters):"))),
+			wsChild|wsVisible|ssLeft, 20, 162, 464, 20, uintptr(hwnd), 0, hInst, 0)
+		procSendMessageW.Call(lbl2, wmSetFont, font, 1)
+
+		edit2, _, _ := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("EDIT"))), uintptr(unsafe.Pointer(u16(""))),
+			wsChild|wsVisible|wsTabStop|wsBorder|esPassword|esAutoHScroll, 20, 184, 464, 26, uintptr(hwnd), idEditNewPass, hInst, 0)
+		hwndRestPass = syscall.Handle(edit2)
+		procSendMessageW.Call(edit2, wmSetFont, font, 1)
+
+		bOk, _, _ := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("BUTTON"))), uintptr(unsafe.Pointer(u16("Restore Wallet"))),
+			wsChild|wsVisible|wsTabStop|bsDefPushButton, 224, 232, 145, 34, uintptr(hwnd), idBtnDoRestore, hInst, 0)
+		procSendMessageW.Call(bOk, wmSetFont, font, 1)
+
+		bCancel, _, _ := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("BUTTON"))), uintptr(unsafe.Pointer(u16("Cancel"))),
+			wsChild|wsVisible|wsTabStop|bsPushButton, 380, 232, 104, 34, uintptr(hwnd), idBtnCancelRest, hInst, 0)
+		procSendMessageW.Call(bCancel, wmSetFont, font, 1)
+		return 0
+
+	case wmCommand:
+		switch uint16(wParam & 0xffff) {
+		case idBtnDoRestore:
+			phrase := getWindowText(hwndRestPhrase)
+			pass := getWindowText(hwndRestPass)
+			keystorePath := filepath.Join(appDir(), "wallet.keystore.json")
+			addr, err := restoreWalletFromMnemonic(phrase, pass, keystorePath, keyPath())
+			if err != nil {
+				procMessageBoxW.Call(uintptr(hwnd), uintptr(unsafe.Pointer(u16("Restore failed: "+err.Error()))), uintptr(unsafe.Pointer(u16("SYNTHOS Collective™ Wallet"))), mbOK|mbIconError)
+				return 0
+			}
+			cliPayoutAddress = addr
+			restoreDoneAddr = addr
+			msg := fmt.Sprintf("Wallet restored with your new password!\r\n\r\nPublic Address:\r\n%s\r\n\r\nEncrypted Keystore:\r\n%s", addr, keystorePath)
+			procMessageBoxW.Call(uintptr(hwnd), uintptr(unsafe.Pointer(u16(msg))), uintptr(unsafe.Pointer(u16("SYNTHOS Collective™ Wallet Restored"))), mbOK|mbIconInfo)
+			procDestroyWindow.Call(uintptr(hwnd))
+		case idBtnCancelRest:
+			procDestroyWindow.Call(uintptr(hwnd))
+		}
+		return 0
+
+	case wmClose:
+		procDestroyWindow.Call(uintptr(hwnd))
 		return 0
 	}
 	ret, _, _ := procDefWindowProcW.Call(uintptr(hwnd), uintptr(msg), wParam, lParam)

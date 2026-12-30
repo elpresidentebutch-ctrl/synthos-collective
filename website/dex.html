@@ -436,11 +436,9 @@
             </div>
           </div>
 
-          <details class="signer-box">
-            <summary>Advanced / Key Settings (Optional)</summary>
-            <input type="password" id="signerPrivateKey" placeholder="Optional private key (hex) to sign consensus tx directly" />
-            <small style="color:var(--muted);display:block;margin-top:4px">If left empty, runs quote verification against live chain state.</small>
-          </details>
+          <div class="signer-box">
+            <small style="color:var(--muted);display:block">Never enter a private key or 12 words on any website. Quote verification runs directly against live chain state; transaction signing is performed locally in the SYNTHOS node app.</small>
+          </div>
 
           <button id="btnExecuteSwap" class="action-btn" style="margin-top:16px" onclick="executeSwap()">
             Swap Tokens
@@ -471,10 +469,9 @@
               <span class="token-select" id="liqAssetBadge">USDC</span>
             </div>
           </div>
-          <details class="signer-box">
-            <summary>Signer Private Key (Required to commit)</summary>
-            <input type="password" id="liqPrivateKey" placeholder="64-character hex private key" />
-          </details>
+          <div class="signer-box">
+            <small style="color:var(--muted);display:block">Never enter a private key or 12 words on any website. Sign liquidity deposits locally using the SYNTHOS node app.</small>
+          </div>
           <button id="btnAddLiquidity" class="action-btn" style="margin-top:16px" onclick="executeAddLiquidity()">
             Deposit Liquidity to Pool
           </button>
@@ -502,10 +499,9 @@
               <input type="number" id="faucetAmount" class="swap-input" value="10000" />
             </div>
           </div>
-          <details class="signer-box">
-            <summary>Authorized Issuer Key (Optional)</summary>
-            <input type="password" id="faucetPrivateKey" placeholder="Leave blank to use node default authority" />
-          </details>
+          <div class="signer-box">
+            <small style="color:var(--muted);display:block">Never enter a private key or 12 words on any website. Testnet asset issuance uses node authority locally.</small>
+          </div>
           <button id="btnFaucetMint" class="action-btn" style="margin-top:16px" onclick="executeMintAsset()">
             Mint Test Assets
           </button>
@@ -727,7 +723,6 @@
       const tokenIn = document.getElementById("swapTokenIn").value;
       const tokenOut = document.getElementById("swapTokenOut").value;
       const amtIn = parseFloat(document.getElementById("swapAmountIn").value);
-      const privKey = document.getElementById("signerPrivateKey").value.trim();
 
       if (!amtIn || amtIn <= 0) {
         banner.className = "status-banner error";
@@ -749,7 +744,6 @@
           in_is_syn: isSynIn,
           min_amount_out: 1
         };
-        if (privKey) payload.private_key = privKey;
 
         const res = await fetch(`${API}/dex/swap`, {
           method: "POST",
@@ -779,11 +773,10 @@
       const asset = document.getElementById("liqAssetId").value.trim().toUpperCase();
       const synAmt = parseFloat(document.getElementById("liqSynAmount").value);
       const assetAmt = parseFloat(document.getElementById("liqAssetAmount").value);
-      const privKey = document.getElementById("liqPrivateKey").value.trim();
 
-      if (!asset || !synAmt || !assetAmt || !privKey) {
+      if (!asset || !synAmt || !assetAmt) {
         banner.className = "status-banner error";
-        banner.textContent = "Please fill in Asset, SYN Amount, Asset Amount, and Private Key.";
+        banner.textContent = "Please fill in Asset, SYN Amount, and Asset Amount.";
         return;
       }
 
@@ -795,8 +788,7 @@
           asset_id: asset,
           syn_amount: Math.floor(synAmt * 1000000),
           asset_amount: Math.floor(assetAmt * 1000000),
-          min_shares: 1,
-          private_key: privKey
+          min_shares: 1
         };
         const res = await fetch(`${API}/dex/liquidity`, {
           method: "POST",
@@ -825,7 +817,6 @@
       const asset = document.getElementById("faucetAsset").value.trim().toUpperCase();
       const to = document.getElementById("faucetToAddress").value.trim();
       const amt = parseFloat(document.getElementById("faucetAmount").value);
-      const privKey = document.getElementById("faucetPrivateKey").value.trim();
 
       if (!asset || !amt) {
         banner.className = "status-banner error";
@@ -840,8 +831,7 @@
         const payload = {
           asset_id: asset,
           amount: Math.floor(amt * 1000000),
-          to: to || undefined,
-          private_key: privKey || undefined
+          to: to || undefined
         };
         const res = await fetch(`${API}/dex/issue`, {
           method: "POST",
