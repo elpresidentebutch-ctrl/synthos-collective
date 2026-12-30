@@ -19,6 +19,9 @@ const (
 type SessionRecord struct {
 	SessionID     string       `json:"session_id"`
 	Hash          string       `json:"hash"`
+	Title         string       `json:"title,omitempty"`
+	Description   string       `json:"description,omitempty"`
+	FileName      string       `json:"file_name,omitempty"`
 	Status        string       `json:"status"`
 	TestMode      bool         `json:"test_mode,omitempty"`
 	PaymentIntent string       `json:"payment_intent,omitempty"`

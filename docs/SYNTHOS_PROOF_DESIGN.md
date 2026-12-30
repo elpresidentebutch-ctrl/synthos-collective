@@ -46,8 +46,9 @@ Because `Tx.validateBasic()` requires `Amount > 0` and `Fee > 0`, and unknown `T
 - Maintain an in-memory serialized nonce queue (synchronized with `/account/<sealer_addr>` on startup and on nonce-mismatch retry) so concurrent proof requests do not collide on `Nonce`.
 - Query `/status` (or `base_fee` from the node) before signing so `Fee >= max(baseFee, 10)`.
 
-### Rate Limiting & Abuse Controls
-- Per-IP token-bucket / sliding-window rate limit (e.g., 10 proofs/minute/IP, configurable) plus a global daily cap to bound SYN fee spend.
+### Access Control & Rate Limiting (Admin-Gated Initial Launch)
+- **Initial Mainnet Launch:** `POST /api/proof/seal` and the `/prove` UI are gated behind a server-side admin bearer token / API key (`SYNTHOS_PROOF_ADMIN_TOKEN`, stored only on the server, never in Desktop/OneDrive/git) so **only James Isham Williams Sr.™** (or explicitly issued client API keys) can trigger sealing. `/verify` and `GET /api/proof/verify` remain public so anyone can verify receipts.
+- Per-IP / per-key token-bucket rate limit (e.g., 10 proofs/minute, configurable) plus a global daily cap to bound SYN fee spend.
 - Input validation: `hash` must match `^[0-9a-f]{64}$` (case-normalized to lowercase); reject anything else with `400 Bad Request`.
 - Idempotency: if `hash` is already in the Proof Index, return the existing receipt instead of spending another tx/fee.
 
@@ -131,3 +132,15 @@ abcitypes.Event{
 ```
 
 Once enabled across all validators, CometBFT's `tx_search?query="synthos_proof.hash='<sha256>'"` can resolve proofs directly from the node without relying on the service's Proof Index.
+
+---
+
+## 8. Post-Launch Commercial & Enterprise Roadmap (After Dec 6th Launch)
+
+1. **Downloadable PDF Certificates (Client-Side):**
+   - Generate a branded **SYNTHOS Proof™** PDF certificate directly in the browser from the JSON receipt (`tx_id`, `block_height`, `block_time`, `hash`, `SEALER_ADDRESS`, `PROOF_ADDRESS`, plus optional Merkle path for batched proofs and a QR code linking to `/verify`). No server-side document rendering required.
+2. **Self-Serve API Keys & Billing (Stripe / Crypto):**
+   - Transition from the initial admin-gated launch (`SYNTHOS_PROOF_ADMIN_TOKEN`) to tiered self-serve API keys with per-key rate limits, usage metering, and Stripe + crypto/SYN billing (pay-as-you-go packs, monthly API tiers, and dedicated enterprise plans).
+3. **RFC 3161 / eIDAS Qualified Timestamps (Enterprise Compliance):**
+   - Optional dual-stamping adapter for regulated EU/government buyers: pair each **SYNTHOS Proof™** on-chain receipt with an RFC 3161 / eIDAS-compliant TSA token so a single certificate satisfies both cryptographic blockchain verification and legacy PKI/legal standards.
+

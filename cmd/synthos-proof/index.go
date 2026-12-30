@@ -5,10 +5,16 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
-// ProofRecord stores the on-chain receipt for a sealed SHA-256 fingerprint.
+// UntitledDocumentTitle is displayed on certificates and verification responses
+// for legacy proofs that were sealed before document titles were recorded.
+const UntitledDocumentTitle = "Untitled document"
+
+// ProofRecord stores the on-chain receipt and optional off-chain document
+// metadata for a sealed SHA-256 fingerprint.
 type ProofRecord struct {
 	Hash         string `json:"hash"`
 	TxID         string `json:"tx_id"`
@@ -16,6 +22,25 @@ type ProofRecord struct {
 	BlockTimeUTC string `json:"block_time_utc"`
 	ChainID      string `json:"chain_id"`
 	Sealer       string `json:"sealer"`
+	Title        string `json:"title,omitempty"`
+	Description  string `json:"description,omitempty"`
+	FileName     string `json:"file_name,omitempty"`
+}
+
+// DisplayTitle returns the trimmed document title, or UntitledDocumentTitle for
+// proofs without a title.
+func (r ProofRecord) DisplayTitle() string {
+	if t := strings.TrimSpace(r.Title); t != "" {
+		return t
+	}
+	return UntitledDocumentTitle
+}
+
+// WithDisplayTitle returns a copy of r with Title populated with
+// UntitledDocumentTitle if no title is stored.
+func (r ProofRecord) WithDisplayTitle() ProofRecord {
+	r.Title = r.DisplayTitle()
+	return r
 }
 
 // ProofIndex is a persistent, thread-safe local lookup index mapping SHA-256
@@ -60,6 +85,23 @@ func (idx *ProofIndex) Get(hash string) (ProofRecord, bool) {
 	defer idx.mu.RUnlock()
 	rec, ok := idx.records[hash]
 	return rec, ok
+}
+
+// GetByTxID returns the stored ProofRecord matching txID (case-insensitive, with
+// or without 0x prefix), if present.
+func (idx *ProofIndex) GetByTxID(txID string) (ProofRecord, bool) {
+	want := normalizeTxID(txID)
+	if want == "" {
+		return ProofRecord{}, false
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	for _, rec := range idx.records {
+		if normalizeTxID(rec.TxID) == want {
+			return rec, true
+		}
+	}
+	return ProofRecord{}, false
 }
 
 // Put stores rec under rec.Hash and persists the index atomically to disk.

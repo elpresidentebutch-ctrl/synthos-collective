@@ -815,3 +815,231 @@ func TestFounderPassSealingLimitsAndCORS(t *testing.T) {
 		t.Fatalf("expected 503 when FOUNDER_PASS_ENABLED=0, got %d", offRec.Code)
 	}
 }
+
+func TestOffChainMetadataNotOnChainAndVerify(t *testing.T) {
+	priv, addr := newTestKey(t)
+	mc := newMockChain()
+	idx, _ := NewProofIndex(filepath.Join(t.TempDir(), "proofs.json"))
+	srv := &Server{
+		Client:     mc,
+		Sealer:     NewSealer(priv, mc),
+		SealerAddr: addr,
+		Index:      idx,
+		Authorizer: AdminTokenAuthorizer{Token: "tok"},
+	}
+	h := srv.Handler()
+	docHash := shaHex("ngo-doc")
+
+	// Reject title > 120 chars and description > 300 chars
+	tooLongTitle := fmt.Sprintf(`{"hash":%q,"title":%q}`, docHash, strings.Repeat("A", 121))
+	reqBadT := httptest.NewRequest(http.MethodPost, "/api/seal", strings.NewReader(tooLongTitle))
+	reqBadT.Header.Set("Authorization", "Bearer tok")
+	recBadT := httptest.NewRecorder()
+	h.ServeHTTP(recBadT, reqBadT)
+	if recBadT.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >120 char title, got %d", recBadT.Code)
+	}
+
+	tooLongDesc := fmt.Sprintf(`{"hash":%q,"title":"OK","description":%q}`, docHash, strings.Repeat("B", 301))
+	reqBadD := httptest.NewRequest(http.MethodPost, "/api/seal", strings.NewReader(tooLongDesc))
+	reqBadD.Header.Set("Authorization", "Bearer tok")
+	recBadD := httptest.NewRecorder()
+	h.ServeHTTP(recBadD, reqBadD)
+	if recBadD.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >300 char description, got %d", recBadD.Code)
+	}
+
+	// Seal with title, description, and path-prefixed file_name
+	payload := fmt.Sprintf(`{"hash":%q,"title":"New Green Oil Trust Website, newgreenoiltrust.com","description":"Full-page snapshot captured Dec 29, 2026.","file_name":"C:\\Users\\alice\\NewGreenOilTrust_website_snapshot_2026-12-30.pdf"}`, docHash)
+	req := httptest.NewRequest(http.MethodPost, "/api/seal", strings.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer tok")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("seal failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var sealed ProofRecord
+	if err := json.Unmarshal(rec.Body.Bytes(), &sealed); err != nil {
+		t.Fatal(err)
+	}
+	if sealed.Title != "New Green Oil Trust Website, newgreenoiltrust.com" ||
+		sealed.Description != "Full-page snapshot captured Dec 29, 2026." ||
+		sealed.FileName != "NewGreenOilTrust_website_snapshot_2026-12-30.pdf" {
+		t.Fatalf("unexpected sealed metadata: %+v", sealed)
+	}
+
+	// Confirm on-chain tx metadata does NOT contain title, description, or file_name
+	committed, err := mc.FetchTx(context.Background(), sealed.TxID)
+	if err != nil {
+		t.Fatalf("fetch tx: %v", err)
+	}
+	if len(committed.Tx.Metadata) != 3 {
+		t.Fatalf("expected only 3 on-chain metadata entries (hash/type/v), got %+v", committed.Tx.Metadata)
+	}
+	for _, kv := range committed.Tx.Metadata {
+		if kv.Key == "title" || kv.Key == "description" || kv.Key == "file_name" {
+			t.Fatalf("off-chain metadata leaked on-chain: %+v", kv)
+		}
+	}
+
+	// Verify endpoint returns off-chain title, description, and file_name
+	vReq := httptest.NewRequest(http.MethodGet, "/api/verify?tx_id="+sealed.TxID+"&hash="+docHash, nil)
+	vRec := httptest.NewRecorder()
+	h.ServeHTTP(vRec, vReq)
+	var vOut struct {
+		Match       bool   `json:"match"`
+		Title       string `json:"title"`
+		Description string `json:"description"`
+		FileName    string `json:"file_name"`
+	}
+	if err := json.Unmarshal(vRec.Body.Bytes(), &vOut); err != nil {
+		t.Fatal(err)
+	}
+	if !vOut.Match || vOut.Title != sealed.Title || vOut.Description != sealed.Description || vOut.FileName != sealed.FileName {
+		t.Fatalf("unexpected /api/verify metadata: %+v", vOut)
+	}
+}
+
+func TestStripeCheckoutPreservesOffChainMetadata(t *testing.T) {
+	priv, addr := newTestKey(t)
+	mc := newMockChain()
+	mc.balances[addr] = 500
+	idx, _ := NewProofIndex("")
+	sessStore, _ := NewSessionStore("")
+	stripe := &mockStripeClient{testMode: true}
+	whSecret := "whsec_meta_test"
+
+	srv := &Server{
+		Client:              mc,
+		Sealer:              NewSealer(priv, mc),
+		SealerAddr:          addr,
+		Index:               idx,
+		Sessions:            sessStore,
+		Stripe:              stripe,
+		StripeWebhookSecret: whSecret,
+		TestCheckoutEnabled: true,
+	}
+	h := srv.Handler()
+	docHash := shaHex("paid-meta-doc")
+
+	reqBody := fmt.Sprintf(`{"hash":%q,"title":"Board Resolution 2026-04","description":"Signed minutes","file_name":"board_res_2026_04.docx"}`, docHash)
+	req := httptest.NewRequest(http.MethodPost, "/api/request-seal", strings.NewReader(reqBody))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("request-seal status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var csOut struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &csOut)
+
+	// Webhook only passes metadata.hash; server recovers title/description/file_name from SessionStore
+	evtBody := []byte(fmt.Sprintf(`{"type":"checkout.session.completed","data":{"object":{"id":%q,"payment_status":"paid","payment_intent":"pi_meta_1","metadata":{"hash":%q}}}}`, csOut.SessionID, docHash))
+	whReq := httptest.NewRequest(http.MethodPost, "/api/stripe/webhook", bytes.NewReader(evtBody))
+	whReq.Header.Set("Stripe-Signature", signStripeWebhook(evtBody, whSecret, time.Now().Unix()))
+	whRec := httptest.NewRecorder()
+	h.ServeHTTP(whRec, whReq)
+	if whRec.Code != http.StatusOK {
+		t.Fatalf("webhook status=%d body=%s", whRec.Code, whRec.Body.String())
+	}
+
+	stored, ok := idx.Get(docHash)
+	if !ok || stored.Title != "Board Resolution 2026-04" || stored.Description != "Signed minutes" || stored.FileName != "board_res_2026_04.docx" {
+		t.Fatalf("expected metadata persisted after Stripe webhook, got %+v", stored)
+	}
+}
+
+func TestLegacyUntitledProofAndCertificateSinglePage(t *testing.T) {
+	priv, addr := newTestKey(t)
+	mc := newMockChain()
+	idx, _ := NewProofIndex("")
+	srv := &Server{
+		Client:     mc,
+		Sealer:     NewSealer(priv, mc),
+		SealerAddr: addr,
+		Index:      idx,
+		Authorizer: AdminTokenAuthorizer{Token: "tok"},
+	}
+	h := srv.Handler()
+
+	// Seal legacy proof without title/description/file_name
+	docHash := shaHex("legacy-doc")
+	req := httptest.NewRequest(http.MethodPost, "/api/seal", strings.NewReader(`{"hash":"`+docHash+`"}`))
+	req.Header.Set("Authorization", "Bearer tok")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var sealed ProofRecord
+	_ = json.Unmarshal(rec.Body.Bytes(), &sealed)
+	if sealed.Title != UntitledDocumentTitle {
+		t.Fatalf("expected %q for untitled proof response, got %q", UntitledDocumentTitle, sealed.Title)
+	}
+
+	// GET /api/proof and GET /api/verify both report "Untitled document"
+	pReq := httptest.NewRequest(http.MethodGet, "/api/proof/"+docHash, nil)
+	pRec := httptest.NewRecorder()
+	h.ServeHTTP(pRec, pReq)
+	var pOut ProofRecord
+	_ = json.Unmarshal(pRec.Body.Bytes(), &pOut)
+	if pOut.Title != UntitledDocumentTitle {
+		t.Fatalf("expected /api/proof title=%q, got %q", UntitledDocumentTitle, pOut.Title)
+	}
+
+	vReq := httptest.NewRequest(http.MethodGet, "/api/verify?tx_id="+sealed.TxID+"&hash="+docHash, nil)
+	vRec := httptest.NewRecorder()
+	h.ServeHTTP(vRec, vReq)
+	var vOut struct {
+		Match bool   `json:"match"`
+		Title string `json:"title"`
+	}
+	_ = json.Unmarshal(vRec.Body.Bytes(), &vOut)
+	if !vOut.Match || vOut.Title != UntitledDocumentTitle {
+		t.Fatalf("expected /api/verify match=true title=%q, got %+v", UntitledDocumentTitle, vOut)
+	}
+
+	// Stress-test PDF generation: max-length title (120) + description (300) + filename (180), single page
+	cases := []ProofRecord{
+		{
+			Hash:         "f82adfa0f244cd07ff7beade841634795f3fba188481ac714cf4dbd537aff632",
+			TxID:         "0x876fe6e1d85f555cd9fa006b6107da48bbc6d358461f2dc9d8c023eeaba12b7f",
+			Height:       690259,
+			BlockTimeUTC: "2026-12-30T06:39:27Z",
+			ChainID:      mainnetChainID,
+			Sealer:       "0x441421cf094833652892e97bb9b915550aa5b40a",
+			Title:        "New Green Oil Trust Website, newgreenoiltrust.com",
+			Description:  "Full-page snapshot of the New Green Oil Trust website (No More Toilet to Tap), founded by Sarah Eggleston, captured December 29, 2026.",
+			FileName:     "NewGreenOilTrust_website_snapshot_2026-12-30.pdf",
+		},
+		{
+			Hash:         docHash,
+			TxID:         sealed.TxID,
+			Height:       101,
+			BlockTimeUTC: "2026-12-30T06:39:27Z",
+			ChainID:      mainnetChainID,
+			Sealer:       string(addr),
+		},
+		{
+			Hash:         docHash,
+			TxID:         sealed.TxID,
+			Height:       101,
+			BlockTimeUTC: "2026-12-30T06:39:27Z",
+			ChainID:      "synthos-testnet-1",
+			Sealer:       string(addr),
+			Title:        strings.Repeat("Long Title Word ", 7) + "End12345",
+			Description:  strings.Repeat("Detailed description sentence for stress testing certificate wrapping. ", 4) + "Final check.",
+			FileName:     strings.Repeat("very_long_file_name_", 6) + "2026-12-30.pdf",
+		},
+	}
+	for i, c := range cases {
+		pdfBytes, err := GenerateCertificatePDF(c)
+		if err != nil {
+			t.Fatalf("case %d pdf error: %v", i, err)
+		}
+		if !bytes.HasPrefix(pdfBytes, []byte("%PDF-")) {
+			t.Fatalf("case %d not a PDF", i)
+		}
+		if !bytes.Contains(pdfBytes, []byte("/Count 1")) {
+			t.Fatalf("case %d expected single-page PDF (/Count 1)", i)
+		}
+	}
+}

@@ -12,9 +12,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"synthos-collective/internal/chain"
 )
@@ -114,7 +117,131 @@ const (
 	defaultMinSealerBalance uint64 = 50
 	maxTestModeSeals        int    = 10
 	maxFounderSealsPerDay   int    = 25
+
+	maxTitleRunes       int = 120
+	maxDescriptionRunes int = 300
+	maxFileNameRunes    int = 255
+	maxSealBodyBytes        = 8192
 )
+
+// DocumentMetadata holds optional off-chain document metadata linked to a proof.
+// It is stored off-chain in the proof index and never written on-chain.
+type DocumentMetadata struct {
+	Title       string
+	Description string
+	FileName    string
+}
+
+type sealRequestBody struct {
+	Hash             string `json:"hash"`
+	Title            string `json:"title"`
+	Description      string `json:"description"`
+	FileName         string `json:"file_name"`
+	FilenameAlt      string `json:"filename"`
+	OriginalFileName string `json:"original_file_name"`
+}
+
+func cleanSingleLine(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	prevSpace := false
+	for _, r := range strings.TrimSpace(s) {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func cleanMultiline(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	prevSpace := false
+	for _, r := range strings.TrimSpace(s) {
+		if r == '\r' || r == '\n' || r == '\t' || unicode.IsControl(r) || unicode.IsSpace(r) {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func cleanFileName(s string) string {
+	s = cleanSingleLine(s)
+	if s == "" {
+		return ""
+	}
+	// Strip any client-side directory paths (Windows or POSIX).
+	s = strings.ReplaceAll(s, "\\", "/")
+	s = path.Base(s)
+	if s == "." || s == "/" {
+		return ""
+	}
+	return s
+}
+
+func sanitizeDocumentMetadata(title, description, fileName string) (DocumentMetadata, error) {
+	t := cleanSingleLine(title)
+	if utf8.RuneCountInString(t) > maxTitleRunes {
+		return DocumentMetadata{}, fmt.Errorf("title must be %d characters or fewer", maxTitleRunes)
+	}
+	d := cleanMultiline(description)
+	if utf8.RuneCountInString(d) > maxDescriptionRunes {
+		return DocumentMetadata{}, fmt.Errorf("description must be %d characters or fewer", maxDescriptionRunes)
+	}
+	f := cleanFileName(fileName)
+	if utf8.RuneCountInString(f) > maxFileNameRunes {
+		return DocumentMetadata{}, fmt.Errorf("file_name must be %d characters or fewer", maxFileNameRunes)
+	}
+	return DocumentMetadata{
+		Title:       t,
+		Description: d,
+		FileName:    f,
+	}, nil
+}
+
+func parseSealRequest(r *http.Request) (string, DocumentMetadata, error) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxSealBodyBytes))
+	if err != nil {
+		return "", DocumentMetadata{}, fmt.Errorf("failed to read request body")
+	}
+	var req sealRequestBody
+	if err := json.Unmarshal(body, &req); err != nil {
+		return "", DocumentMetadata{}, fmt.Errorf("invalid JSON body")
+	}
+	if !chain.IsValidSHA256Hex(req.Hash) {
+		return "", DocumentMetadata{}, fmt.Errorf("hash must be 64 lowercase hex characters")
+	}
+	fn := req.FileName
+	if fn == "" {
+		fn = req.FilenameAlt
+	}
+	if fn == "" {
+		fn = req.OriginalFileName
+	}
+	meta, err := sanitizeDocumentMetadata(req.Title, req.Description, fn)
+	if err != nil {
+		return "", DocumentMetadata{}, err
+	}
+	return req.Hash, meta, nil
+}
+
+func applyMetadata(rec *ProofRecord, meta DocumentMetadata) {
+	rec.Title = meta.Title
+	rec.Description = meta.Description
+	rec.FileName = meta.FileName
+}
 
 // Server serves the SYNTHOS Proof™ HTTP API.
 type Server struct {
@@ -259,28 +386,17 @@ func (s *Server) handleFounderSeal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req struct {
-		Hash string `json:"hash"`
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	hash, meta, err := parseSealRequest(r)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "failed to read request body")
-		return
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	if !chain.IsValidSHA256Hex(req.Hash) {
-		writeError(w, http.StatusBadRequest, "hash must be 64 lowercase hex characters")
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
 	s.sealMu.Lock()
 	defer s.sealMu.Unlock()
 
-	if existing, ok := s.Index.Get(req.Hash); ok {
-		writeJSON(w, http.StatusOK, existing)
+	if existing, ok := s.Index.Get(hash); ok {
+		writeJSON(w, http.StatusOK, existing.WithDisplayTitle())
 		return
 	}
 
@@ -302,11 +418,12 @@ func (s *Server) handleFounderSeal(w http.ResponseWriter, r *http.Request) {
 	s.founderDayUsed++
 	s.founderDayMu.Unlock()
 
-	rec, err := s.Sealer.Seal(r.Context(), req.Hash)
+	rec, err := s.Sealer.Seal(r.Context(), hash)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "sealing failed: "+err.Error())
 		return
 	}
+	applyMetadata(&rec, meta)
 	if err := s.Index.Put(rec); err != nil {
 		writeError(w, http.StatusInternalServerError, "sealed on-chain but failed to persist index: "+err.Error())
 		return
@@ -314,7 +431,7 @@ func (s *Server) handleFounderSeal(w http.ResponseWriter, r *http.Request) {
 	if s.Logger != nil {
 		s.Logger.Printf("founder_seal hash=%s time=%s tx_id=%s", rec.Hash, rec.BlockTimeUTC, rec.TxID)
 	}
-	writeJSON(w, http.StatusOK, rec)
+	writeJSON(w, http.StatusOK, rec.WithDisplayTitle())
 }
 
 // handleRequestSeal creates a Stripe Checkout Session for a $1 SYNTHOS Proof™ seal.
@@ -339,27 +456,16 @@ func (s *Server) handleRequestSeal(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var req struct {
-		Hash string `json:"hash"`
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	hash, meta, err := parseSealRequest(r)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "failed to read request body")
-		return
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	if !chain.IsValidSHA256Hex(req.Hash) {
-		writeError(w, http.StatusBadRequest, "hash must be 64 lowercase hex characters")
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	if existing, ok := s.Index.Get(req.Hash); ok {
+	if existing, ok := s.Index.Get(hash); ok {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"already_sealed": true,
-			"proof":          existing,
+			"proof":          existing.WithDisplayTitle(),
 		})
 		return
 	}
@@ -374,7 +480,7 @@ func (s *Server) handleRequestSeal(w http.ResponseWriter, r *http.Request) {
 
 	successURL := s.siteURL() + "/prove/success?session_id={CHECKOUT_SESSION_ID}"
 	cancelURL := s.siteURL() + "/prove"
-	sess, err := s.Stripe.CreateCheckoutSession(r.Context(), req.Hash, successURL, cancelURL)
+	sess, err := s.Stripe.CreateCheckoutSession(r.Context(), hash, successURL, cancelURL)
 	if err != nil {
 		if s.Logger != nil {
 			s.Logger.Printf("stripe checkout create error: %v", err)
@@ -385,11 +491,14 @@ func (s *Server) handleRequestSeal(w http.ResponseWriter, r *http.Request) {
 
 	if s.Sessions != nil {
 		_ = s.Sessions.Put(SessionRecord{
-			SessionID: sess.SessionID,
-			Hash:      req.Hash,
-			Status:    SessionStatusPending,
-			TestMode:  s.Stripe.IsTestMode(),
-			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+			SessionID:   sess.SessionID,
+			Hash:        hash,
+			Title:       meta.Title,
+			Description: meta.Description,
+			FileName:    meta.FileName,
+			Status:      SessionStatusPending,
+			TestMode:    s.Stripe.IsTestMode(),
+			UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
 		})
 	}
 
@@ -453,10 +562,31 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	s.sessionMu.Lock()
 	defer s.sessionMu.Unlock()
 
+	var existingSess SessionRecord
+	var hasSess bool
 	if s.Sessions != nil {
-		if existing, ok := s.Sessions.Get(sessionID); ok && (existing.Status == SessionStatusSealed || existing.Status == SessionStatusRefunded) {
-			writeJSON(w, http.StatusOK, map[string]any{"received": true, "status": existing.Status})
+		existingSess, hasSess = s.Sessions.Get(sessionID)
+		if hasSess && (existingSess.Status == SessionStatusSealed || existingSess.Status == SessionStatusRefunded) {
+			writeJSON(w, http.StatusOK, map[string]any{"received": true, "status": existingSess.Status})
 			return
+		}
+	}
+
+	var meta DocumentMetadata
+	if hasSess {
+		meta = DocumentMetadata{
+			Title:       existingSess.Title,
+			Description: existingSess.Description,
+			FileName:    existingSess.FileName,
+		}
+	}
+	if meta.Title == "" && meta.Description == "" && meta.FileName == "" {
+		fn := evt.Data.Object.Metadata["file_name"]
+		if fn == "" {
+			fn = evt.Data.Object.Metadata["filename"]
+		}
+		if m, err := sanitizeDocumentMetadata(evt.Data.Object.Metadata["title"], evt.Data.Object.Metadata["description"], fn); err == nil {
+			meta = m
 		}
 	}
 
@@ -467,6 +597,9 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 				_ = s.Sessions.Put(SessionRecord{
 					SessionID:     sessionID,
 					Hash:          hash,
+					Title:         meta.Title,
+					Description:   meta.Description,
+					FileName:      meta.FileName,
 					Status:        SessionStatusRefunded,
 					TestMode:      true,
 					PaymentIntent: piID,
@@ -480,16 +613,20 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rec, sealErr := s.sealWithRetry(r.Context(), hash, 3)
+	rec, sealErr := s.sealWithRetry(r.Context(), hash, meta, 3)
 	if sealErr == nil {
 		if s.Sessions != nil {
+			displayRec := rec.WithDisplayTitle()
 			_ = s.Sessions.Put(SessionRecord{
 				SessionID:     sessionID,
 				Hash:          hash,
+				Title:         meta.Title,
+				Description:   meta.Description,
+				FileName:      meta.FileName,
 				Status:        SessionStatusSealed,
 				TestMode:      s.Stripe.IsTestMode(),
 				PaymentIntent: piID,
-				Proof:         &rec,
+				Proof:         &displayRec,
 				UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
 			})
 		}
@@ -514,6 +651,9 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		_ = s.Sessions.Put(SessionRecord{
 			SessionID:     sessionID,
 			Hash:          hash,
+			Title:         meta.Title,
+			Description:   meta.Description,
+			FileName:      meta.FileName,
 			Status:        SessionStatusRefunded,
 			PaymentIntent: piID,
 			RefundID:      refundID,
@@ -524,7 +664,7 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"received": true, "status": SessionStatusRefunded})
 }
 
-func (s *Server) sealWithRetry(ctx context.Context, hash string, attempts int) (ProofRecord, error) {
+func (s *Server) sealWithRetry(ctx context.Context, hash string, meta DocumentMetadata, attempts int) (ProofRecord, error) {
 	if attempts < 1 {
 		attempts = 1
 	}
@@ -537,6 +677,7 @@ func (s *Server) sealWithRetry(ctx context.Context, hash string, attempts int) (
 		}
 		rec, err := s.Sealer.Seal(ctx, hash)
 		if err == nil {
+			applyMetadata(&rec, meta)
 			err = s.Index.Put(rec)
 		}
 		s.sealMu.Unlock()
@@ -574,6 +715,10 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "session not found")
 		return
 	}
+	if rec.Proof != nil {
+		p := rec.Proof.WithDisplayTitle()
+		rec.Proof = &p
+	}
 	writeJSON(w, http.StatusOK, rec)
 }
 
@@ -589,20 +734,9 @@ func (s *Server) sealWithAuthorizer(w http.ResponseWriter, r *http.Request, auth
 		}
 	}
 
-	var req struct {
-		Hash string `json:"hash"`
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	hash, meta, err := parseSealRequest(r)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "failed to read request body")
-		return
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	if !chain.IsValidSHA256Hex(req.Hash) {
-		writeError(w, http.StatusBadRequest, "hash must be 64 lowercase hex characters")
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -610,24 +744,25 @@ func (s *Server) sealWithAuthorizer(w http.ResponseWriter, r *http.Request, auth
 	s.sealMu.Lock()
 	defer s.sealMu.Unlock()
 
-	if existing, ok := s.Index.Get(req.Hash); ok {
-		writeJSON(w, http.StatusOK, existing)
+	if existing, ok := s.Index.Get(hash); ok {
+		writeJSON(w, http.StatusOK, existing.WithDisplayTitle())
 		return
 	}
 
 	// Step 3 (Stripe) hook: before sealing a new hash, verify payment/credit here
 	// or inside SealAuthorizer when transitioning from admin-only to paid seals.
 
-	rec, err := s.Sealer.Seal(r.Context(), req.Hash)
+	rec, err := s.Sealer.Seal(r.Context(), hash)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "sealing failed: "+err.Error())
 		return
 	}
+	applyMetadata(&rec, meta)
 	if err := s.Index.Put(rec); err != nil {
 		writeError(w, http.StatusInternalServerError, "sealed on-chain but failed to persist index: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, rec)
+	writeJSON(w, http.StatusOK, rec.WithDisplayTitle())
 }
 
 func (s *Server) handleGetProof(w http.ResponseWriter, r *http.Request) {
@@ -645,7 +780,7 @@ func (s *Server) handleGetProof(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "proof not found in local index")
 		return
 	}
-	writeJSON(w, http.StatusOK, rec)
+	writeJSON(w, http.StatusOK, rec.WithDisplayTitle())
 }
 
 func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
@@ -704,6 +839,21 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
+
+	title := UntitledDocumentTitle
+	var description, fileName string
+	if s.Index != nil {
+		indexed, ok := s.Index.Get(onChainHash)
+		if !ok {
+			indexed, ok = s.Index.GetByTxID(txID)
+		}
+		if ok {
+			title = indexed.DisplayTitle()
+			description = indexed.Description
+			fileName = indexed.FileName
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"match":          true,
 		"reason":         "official SYNTHOS Proof™ verified on-chain",
@@ -711,6 +861,9 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		"height":         committed.Height,
 		"block_time_utc": committed.BlockTimeUTC,
 		"hash":           onChainHash,
+		"title":          title,
+		"description":    description,
+		"file_name":      fileName,
 		"sealer":         string(s.SealerAddr),
 		"proof_address":  string(chain.ProofSinkAddress),
 	})

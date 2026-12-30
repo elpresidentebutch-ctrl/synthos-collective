@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -33,21 +34,25 @@ func main() {
 		runFounderKeygen(os.Args[2:])
 	case "serve":
 		runServe(os.Args[2:])
+	case "backfill":
+		runBackfill(os.Args[2:])
 	default:
 		usage()
 	}
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `SYNTHOS Proof™ Sealing Service (Testnet Only)
+	fmt.Fprintln(os.Stderr, `SYNTHOS Proof™ Sealing Service — SYNTHOS Collective™
 
 Usage:
-  synthos-proof keygen --out <path> [--env-out <path>]
-  synthos-proof serve  [--listen 127.0.0.1:8443] [--node-api http://127.0.0.1:18090]
-                       [--comet-rpc http://127.0.0.1:37657] [--index data/proofs.json]
-                       [--key-file /etc/synthos-proof/sealer.key]
-                       [--tls-cert cert.pem --tls-key key.pem]
-                       [--rate-per-min 30] [--rate-burst 10] [--trust-proxy]`)
+  synthos-proof keygen   --out <path> [--env-out <path>]
+  synthos-proof serve    [--listen 127.0.0.1:8443] [--node-api http://127.0.0.1:18090]
+                         [--comet-rpc http://127.0.0.1:37657] [--index data/proofs.json]
+                         [--key-file /etc/synthos-proof/sealer.key]
+                         [--tls-cert cert.pem --tls-key key.pem]
+                         [--rate-per-min 30] [--rate-burst 10] [--trust-proxy]
+  synthos-proof backfill --index <path> --hash <sha256> [--tx <tx_id>]
+                         --title <title> [--description <desc>] [--file-name <name>]`)
 	os.Exit(2)
 }
 
@@ -131,6 +136,45 @@ func runFounderKeygen(args []string) {
 	}
 	fmt.Printf("FOUNDER_CODE (save in password manager, shown ONCE): %s\n", code)
 	fmt.Printf("FOUNDER_TOKEN_SHA256=%s\n", hashHex)
+}
+
+func runBackfill(args []string) {
+	fs := flag.NewFlagSet("backfill", flag.ExitOnError)
+	indexPath := fs.String("index", envOr("SYNTHOS_PROOF_INDEX_PATH", "/var/lib/synthos-proof/proofs.json"), "path to persistent proof index JSON")
+	hash := fs.String("hash", "", "64-char lowercase SHA-256 fingerprint to update")
+	txID := fs.String("tx", "", "optional tx_id safety check (must match stored record)")
+	title := fs.String("title", "", "document title (max 120 chars)")
+	description := fs.String("description", "", "optional document description (max 300 chars)")
+	fileName := fs.String("file-name", "", "original file name")
+	_ = fs.Parse(args)
+
+	h := strings.TrimSpace(strings.ToLower(*hash))
+	if !chain.IsValidSHA256Hex(h) {
+		log.Fatal("backfill requires valid 64-char lowercase hex --hash")
+	}
+	meta, err := sanitizeDocumentMetadata(*title, *description, *fileName)
+	if err != nil {
+		log.Fatalf("invalid metadata: %v", err)
+	}
+
+	idx, err := NewProofIndex(*indexPath)
+	if err != nil {
+		log.Fatalf("open proof index %s: %v", *indexPath, err)
+	}
+	rec, ok := idx.Get(h)
+	if !ok {
+		log.Fatalf("proof %s not found in %s", h, *indexPath)
+	}
+	if strings.TrimSpace(*txID) != "" && normalizeTxID(rec.TxID) != normalizeTxID(*txID) {
+		log.Fatalf("tx_id mismatch for %s: index has %s, flag has %s", h, rec.TxID, *txID)
+	}
+
+	applyMetadata(&rec, meta)
+	if err := idx.Put(rec); err != nil {
+		log.Fatalf("persist backfilled record: %v", err)
+	}
+	out, _ := json.MarshalIndent(rec, "", "  ")
+	fmt.Println(string(out))
 }
 
 func runServe(args []string) {
