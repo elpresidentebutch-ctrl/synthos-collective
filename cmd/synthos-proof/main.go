@@ -59,7 +59,7 @@ Usage:
                          [--rate-per-min 30] [--rate-burst 10] [--trust-proxy]
   synthos-proof backfill       --index <path> --hash <sha256> [--tx <tx_id>]
                                --title <title> [--description <desc>] [--file-name <name>]
-  synthos-proof voucher-create --batch <name> --count <N> [--days 90] [--store <path>] [--out <file>]
+  synthos-proof voucher-create --batch <name> --count <N> [--days 90 | --expires <RFC3339>] [--store <path>] [--out <file>]
   synthos-proof voucher-list   [--store <path>] [--batch <name>] [--status unused|used|revoked]
   synthos-proof voucher-revoke [--store <path>] (--code <code> | --hash <sha256> | --batch <name>)`)
 	os.Exit(2)
@@ -186,28 +186,57 @@ func runBackfill(args []string) {
 	fmt.Println(string(out))
 }
 
+func parseVoucherExpires(raw string) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	layouts := []string{
+		time.RFC3339,
+		"2006-01-02T15:04:05Z",
+		"2006-01-02 15:04:05 UTC",
+		"2006-01-02 15:04 UTC",
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("invalid --expires %q (use RFC3339 UTC, e.g. 2027-02-01T07:59:00Z)", raw)
+}
+
 func runVoucherCreate(args []string) {
 	fs := flag.NewFlagSet("voucher-create", flag.ExitOnError)
 	storePath := fs.String("store", envOr("SYNTHOS_PROOF_VOUCHERS_PATH", "/var/lib/synthos-proof/vouchers.json"), "path to voucher hash store JSON")
 	batch := fs.String("batch", "", "batch name (e.g. linkedin-jan-2027)")
 	count := fs.Int("count", 0, "number of single-use codes to create")
-	days := fs.Int("days", defaultVoucherExpiryDays, "days until expiration")
+	days := fs.Int("days", defaultVoucherExpiryDays, "days until expiration (ignored if --expires is set)")
+	expiresFlag := fs.String("expires", "", "exact UTC expiration timestamp (RFC3339, e.g. 2027-02-01T07:59:00Z)")
 	outPath := fs.String("out", "", "path to save root-only (0600) plaintext codes file")
 	_ = fs.Parse(args)
 
 	if strings.TrimSpace(*batch) == "" || *count < 1 {
 		log.Fatal("voucher-create requires --batch <name> and --count <N>")
 	}
-	if *days < 1 {
-		log.Fatal("--days must be at least 1")
+
+	now := time.Now().UTC()
+	var expiresAt time.Time
+	if strings.TrimSpace(*expiresFlag) != "" {
+		parsed, err := parseVoucherExpires(*expiresFlag)
+		if err != nil {
+			log.Fatal(err)
+		}
+		expiresAt = parsed
+	} else {
+		if *days < 1 {
+			log.Fatal("--days must be at least 1")
+		}
+		expiresAt = now.Add(time.Duration(*days) * 24 * time.Hour)
 	}
 
 	store, err := NewVoucherStore(*storePath)
 	if err != nil {
 		log.Fatalf("open voucher store %s: %v", *storePath, err)
 	}
-	now := time.Now().UTC()
-	expiresAt := now.Add(time.Duration(*days) * 24 * time.Hour)
 	codes, err := store.CreateBatch(*batch, *count, expiresAt, now)
 	if err != nil {
 		log.Fatalf("create batch: %v", err)
@@ -258,12 +287,16 @@ func runVoucherList(args []string) {
 		return
 	}
 	for _, r := range records {
-		short := r.CodeHash
-		if len(short) > 12 {
-			short = short[:12]
+		shortHash := r.CodeHash
+		if len(shortHash) > 12 {
+			shortHash = shortHash[:12]
 		}
-		fmt.Printf("hash=%s... batch=%s status=%s expires=%s used_at=%s tx_id=%s\n",
-			short, r.Batch, r.Status, r.ExpiresAt, r.UsedAt, r.TxID)
+		shortID := r.ShortID
+		if shortID == "" {
+			shortID = "-"
+		}
+		fmt.Printf("short_id=%s hash=%s... batch=%s status=%s expires=%s used_at=%s tx_id=%s\n",
+			shortID, shortHash, r.Batch, r.Status, r.ExpiresAt, r.UsedAt, r.TxID)
 	}
 }
 

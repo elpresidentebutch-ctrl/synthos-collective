@@ -323,3 +323,56 @@ func TestVoucherReloadsCodesCreatedWhileServerRunning(t *testing.T) {
 		t.Fatalf("expected CLI store to see code marked used, got %+v", used)
 	}
 }
+
+func TestVoucherExactExpiresAndShortID(t *testing.T) {
+	exp, err := parseVoucherExpires("2027-02-01T07:59:00Z")
+	if err != nil {
+		t.Fatalf("parseVoucherExpires RFC3339: %v", err)
+	}
+	if got := exp.Format(time.RFC3339); got != "2027-02-01T07:59:00Z" {
+		t.Fatalf("unexpected parsed expiry: %s", got)
+	}
+	if exp2, err := parseVoucherExpires("2027-02-01 07:59 UTC"); err != nil || !exp2.Equal(exp) {
+		t.Fatalf("expected '2027-02-01 07:59 UTC' to match %v, got %v err=%v", exp, exp2, err)
+	}
+	if _, err := parseVoucherExpires("not-a-date"); err == nil {
+		t.Fatal("expected error for invalid --expires value")
+	}
+
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "vouchers.json")
+	vs, err := NewVoucherStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	codes, err := vs.CreateBatch("exact-exp", 3, exp, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawJSON, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := vs.List("exact-exp", VoucherStatusUnused)
+	if len(list) != 3 {
+		t.Fatalf("expected 3 unused records, got %d", len(list))
+	}
+	for _, c := range codes {
+		if strings.Contains(string(rawJSON), c) {
+			t.Fatalf("full plaintext code %q leaked into store file", c)
+		}
+		wantShort := "…" + c[len(c)-4:]
+		if got := VoucherShortID(c); got != wantShort {
+			t.Fatalf("expected short_id %q, got %q", wantShort, got)
+		}
+	}
+	for _, r := range list {
+		if r.ExpiresAt != "2027-02-01T07:59:00Z" {
+			t.Fatalf("expected exact ExpiresAt 2027-02-01T07:59:00Z, got %q", r.ExpiresAt)
+		}
+		if !strings.HasPrefix(r.ShortID, "…") || len([]rune(r.ShortID)) != 5 {
+			t.Fatalf("unexpected stored ShortID %q", r.ShortID)
+		}
+	}
+}

@@ -43,6 +43,7 @@ var (
 // for a single-use SYNTHOS Proof™ free stamp code.
 type VoucherRecord struct {
 	CodeHash  string `json:"code_hash"`
+	ShortID   string `json:"short_id,omitempty"`
 	Batch     string `json:"batch"`
 	Status    string `json:"status"`
 	CreatedAt string `json:"created_at"`
@@ -50,6 +51,16 @@ type VoucherRecord struct {
 	UsedAt    string `json:"used_at,omitempty"`
 	TxID      string `json:"tx_id,omitempty"`
 	RevokedAt string `json:"revoked_at,omitempty"`
+}
+
+// VoucherShortID returns the last 4 characters of a normalized voucher code
+// prefixed with an ellipsis (e.g. "…XFJ7").
+func VoucherShortID(raw string) string {
+	norm := NormalizeVoucherCode(raw)
+	if len(norm) <= 4 {
+		return norm
+	}
+	return "…" + norm[len(norm)-4:]
 }
 
 // VoucherStore is a persistent, thread-safe store mapping SHA-256 hashes of
@@ -185,6 +196,7 @@ func (s *VoucherStore) CreateBatch(batch string, count int, expiresAt time.Time,
 		}
 		s.records[h] = VoucherRecord{
 			CodeHash:  h,
+			ShortID:   VoucherShortID(code),
 			Batch:     batch,
 			Status:    VoucherStatusUnused,
 			CreatedAt: created,
