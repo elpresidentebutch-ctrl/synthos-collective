@@ -139,6 +139,7 @@ type sealRequestBody struct {
 	FileName         string `json:"file_name"`
 	FilenameAlt      string `json:"filename"`
 	OriginalFileName string `json:"original_file_name"`
+	Code             string `json:"code"`
 }
 
 func cleanSingleLine(s string) string {
@@ -211,17 +212,17 @@ func sanitizeDocumentMetadata(title, description, fileName string) (DocumentMeta
 	}, nil
 }
 
-func parseSealRequest(r *http.Request) (string, DocumentMetadata, error) {
+func parseSealRequestWithCode(r *http.Request) (string, DocumentMetadata, string, error) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxSealBodyBytes))
 	if err != nil {
-		return "", DocumentMetadata{}, fmt.Errorf("failed to read request body")
+		return "", DocumentMetadata{}, "", fmt.Errorf("failed to read request body")
 	}
 	var req sealRequestBody
 	if err := json.Unmarshal(body, &req); err != nil {
-		return "", DocumentMetadata{}, fmt.Errorf("invalid JSON body")
+		return "", DocumentMetadata{}, "", fmt.Errorf("invalid JSON body")
 	}
 	if !chain.IsValidSHA256Hex(req.Hash) {
-		return "", DocumentMetadata{}, fmt.Errorf("hash must be 64 lowercase hex characters")
+		return "", DocumentMetadata{}, "", fmt.Errorf("hash must be 64 lowercase hex characters")
 	}
 	fn := req.FileName
 	if fn == "" {
@@ -232,9 +233,14 @@ func parseSealRequest(r *http.Request) (string, DocumentMetadata, error) {
 	}
 	meta, err := sanitizeDocumentMetadata(req.Title, req.Description, fn)
 	if err != nil {
-		return "", DocumentMetadata{}, err
+		return "", DocumentMetadata{}, "", err
 	}
-	return req.Hash, meta, nil
+	return req.Hash, meta, req.Code, nil
+}
+
+func parseSealRequest(r *http.Request) (string, DocumentMetadata, error) {
+	hash, meta, _, err := parseSealRequestWithCode(r)
+	return hash, meta, err
 }
 
 func applyMetadata(rec *ProofRecord, meta DocumentMetadata) {
@@ -250,6 +256,9 @@ type Server struct {
 	SealerAddr          chain.Address
 	Index               *ProofIndex
 	Sessions            *SessionStore
+	Vouchers            *VoucherStore
+	VoucherFailLimiter  *failedAttemptLimiter
+	Now                 func() time.Time
 	Authorizer          SealAuthorizer
 	PaidAuthorizer      SealAuthorizer // Optional legacy hook
 	FounderTokenSHA256  string
@@ -279,6 +288,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/health", s.handleHealth)
 	mux.HandleFunc("/api/seal", s.handleSeal)
 	mux.HandleFunc("/api/founder-seal", s.handleFounderSeal)
+	mux.HandleFunc("/api/voucher-seal", s.handleVoucherSeal)
 	mux.HandleFunc("/api/request-seal", s.handleRequestSeal)
 	mux.HandleFunc("/api/stripe/webhook", s.handleStripeWebhook)
 	mux.HandleFunc("/api/session/", s.handleGetSession)
@@ -360,6 +370,114 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSeal(w http.ResponseWriter, r *http.Request) {
 	s.sealWithAuthorizer(w, r, s.Authorizer, http.StatusUnauthorized)
+}
+
+func (s *Server) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+func (s *Server) handleVoucherSeal(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.Vouchers == nil {
+		writeError(w, http.StatusServiceUnavailable, "free voucher codes are disabled")
+		return
+	}
+
+	now := s.now()
+	ip := s.clientIP(r)
+	if s.VoucherFailLimiter != nil && s.VoucherFailLimiter.isBlocked(ip, now) {
+		writeError(w, http.StatusTooManyRequests, "too many invalid code attempts — please try again in an hour")
+		return
+	}
+
+	hash, meta, bodyCode, err := parseSealRequestWithCode(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	rawCode := strings.TrimSpace(bodyCode)
+	if rawCode == "" {
+		rawCode = strings.TrimSpace(r.Header.Get("X-Voucher-Code"))
+	}
+	if rawCode == "" {
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+			rawCode = strings.TrimSpace(auth[7:])
+		}
+	}
+
+	codeHash, voucherRec, rErr := s.Vouchers.Reserve(rawCode, now)
+	if rErr != nil {
+		switch rErr {
+		case errVoucherNotFound:
+			if s.VoucherFailLimiter != nil {
+				s.VoucherFailLimiter.recordFailure(ip, now)
+			}
+			writeError(w, http.StatusUnauthorized, "invalid free code — please check the code and try again")
+		case errVoucherUsed:
+			writeError(w, http.StatusConflict, "this free code has already been used")
+		case errVoucherRevoked:
+			writeError(w, http.StatusGone, "this free code is no longer valid")
+		case errVoucherExpired:
+			writeError(w, http.StatusGone, "this free code has expired")
+		case errVoucherReserved:
+			writeError(w, http.StatusConflict, "this free code is currently being redeemed — please wait a moment")
+		default:
+			writeError(w, http.StatusBadRequest, rErr.Error())
+		}
+		return
+	}
+
+	markedUsed := false
+	defer func() {
+		if !markedUsed {
+			s.Vouchers.Release(codeHash)
+		}
+	}()
+
+	s.sealMu.Lock()
+	if existing, ok := s.Index.Get(hash); ok {
+		s.sealMu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"already_sealed": true,
+			"proof":          existing.WithDisplayTitle(),
+		})
+		return
+	}
+
+	rec, err := s.Sealer.Seal(r.Context(), hash)
+	if err != nil {
+		s.sealMu.Unlock()
+		writeError(w, http.StatusBadGateway, "sealing failed — your code was not used, please try again")
+		return
+	}
+	applyMetadata(&rec, meta)
+	indexErr := s.Index.Put(rec)
+	s.sealMu.Unlock()
+
+	if markErr := s.Vouchers.MarkUsed(codeHash, rec.TxID, now); markErr != nil {
+		if s.Logger != nil {
+			s.Logger.Printf("voucher_mark_used_error batch=%s tx_id=%s err=%v", voucherRec.Batch, rec.TxID, markErr)
+		}
+	} else {
+		markedUsed = true
+	}
+
+	if indexErr != nil {
+		writeError(w, http.StatusInternalServerError, "sealed on-chain but failed to persist index: "+indexErr.Error())
+		return
+	}
+	if s.Logger != nil {
+		s.Logger.Printf("voucher_seal batch=%s hash=%s time=%s tx_id=%s", voucherRec.Batch, rec.Hash, rec.BlockTimeUTC, rec.TxID)
+	}
+	writeJSON(w, http.StatusOK, rec.WithDisplayTitle())
 }
 
 func (s *Server) handleFounderSeal(w http.ResponseWriter, r *http.Request) {
@@ -922,6 +1040,8 @@ func corsPolicyForPath(path string) (methods, allowHeaders string, ok bool) {
 	switch {
 	case path == "/api/founder-seal":
 		return "POST, OPTIONS", "Content-Type, Authorization, X-Founder-Token", true
+	case path == "/api/voucher-seal":
+		return "POST, OPTIONS", "Content-Type, Authorization, X-Voucher-Code", true
 	case path == "/api/request-seal":
 		return "POST, OPTIONS", "Content-Type", true
 	case path == "/health" ||

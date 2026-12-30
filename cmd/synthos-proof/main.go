@@ -36,6 +36,12 @@ func main() {
 		runServe(os.Args[2:])
 	case "backfill":
 		runBackfill(os.Args[2:])
+	case "voucher-create":
+		runVoucherCreate(os.Args[2:])
+	case "voucher-list":
+		runVoucherList(os.Args[2:])
+	case "voucher-revoke":
+		runVoucherRevoke(os.Args[2:])
 	default:
 		usage()
 	}
@@ -51,8 +57,11 @@ Usage:
                          [--key-file /etc/synthos-proof/sealer.key]
                          [--tls-cert cert.pem --tls-key key.pem]
                          [--rate-per-min 30] [--rate-burst 10] [--trust-proxy]
-  synthos-proof backfill --index <path> --hash <sha256> [--tx <tx_id>]
-                         --title <title> [--description <desc>] [--file-name <name>]`)
+  synthos-proof backfill       --index <path> --hash <sha256> [--tx <tx_id>]
+                               --title <title> [--description <desc>] [--file-name <name>]
+  synthos-proof voucher-create --batch <name> --count <N> [--days 90] [--store <path>] [--out <file>]
+  synthos-proof voucher-list   [--store <path>] [--batch <name>] [--status unused|used|revoked]
+  synthos-proof voucher-revoke [--store <path>] (--code <code> | --hash <sha256> | --batch <name>)`)
 	os.Exit(2)
 }
 
@@ -177,6 +186,130 @@ func runBackfill(args []string) {
 	fmt.Println(string(out))
 }
 
+func runVoucherCreate(args []string) {
+	fs := flag.NewFlagSet("voucher-create", flag.ExitOnError)
+	storePath := fs.String("store", envOr("SYNTHOS_PROOF_VOUCHERS_PATH", "/var/lib/synthos-proof/vouchers.json"), "path to voucher hash store JSON")
+	batch := fs.String("batch", "", "batch name (e.g. linkedin-jan-2027)")
+	count := fs.Int("count", 0, "number of single-use codes to create")
+	days := fs.Int("days", defaultVoucherExpiryDays, "days until expiration")
+	outPath := fs.String("out", "", "path to save root-only (0600) plaintext codes file")
+	_ = fs.Parse(args)
+
+	if strings.TrimSpace(*batch) == "" || *count < 1 {
+		log.Fatal("voucher-create requires --batch <name> and --count <N>")
+	}
+	if *days < 1 {
+		log.Fatal("--days must be at least 1")
+	}
+
+	store, err := NewVoucherStore(*storePath)
+	if err != nil {
+		log.Fatalf("open voucher store %s: %v", *storePath, err)
+	}
+	now := time.Now().UTC()
+	expiresAt := now.Add(time.Duration(*days) * 24 * time.Hour)
+	codes, err := store.CreateBatch(*batch, *count, expiresAt, now)
+	if err != nil {
+		log.Fatalf("create batch: %v", err)
+	}
+
+	saveFile := strings.TrimSpace(*outPath)
+	if saveFile == "" {
+		safeBatch := strings.Map(func(r rune) rune {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+				return r
+			}
+			return '-'
+		}, strings.TrimSpace(*batch))
+		saveFile = filepath.Join("/root", fmt.Sprintf("synthos-proof-vouchers-%s-%s.txt", safeBatch, now.Format("2006-01-02")))
+	}
+	if err := os.MkdirAll(filepath.Dir(saveFile), 0o700); err != nil {
+		log.Fatalf("mkdir %s: %v", filepath.Dir(saveFile), err)
+	}
+	content := fmt.Sprintf("# SYNTHOS Proof™ free voucher codes (SHOWN ONCE)\n# batch: %s\n# created_at: %s\n# expires_at: %s\n%s\n",
+		strings.TrimSpace(*batch), now.Format(time.RFC3339), expiresAt.Format(time.RFC3339), strings.Join(codes, "\n"))
+	if err := os.WriteFile(saveFile, []byte(content), 0o600); err != nil {
+		log.Fatalf("write codes file %s: %v", saveFile, err)
+	}
+	_ = os.Chmod(saveFile, 0o600)
+
+	fmt.Printf("Created %d codes in batch %q (expires %s)\n", len(codes), strings.TrimSpace(*batch), expiresAt.Format(time.RFC3339))
+	fmt.Printf("Saved root-only copy to: %s\n", saveFile)
+	fmt.Println("PLAIN CODES (shown ONCE — store safely):")
+	for _, c := range codes {
+		fmt.Println(c)
+	}
+}
+
+func runVoucherList(args []string) {
+	fs := flag.NewFlagSet("voucher-list", flag.ExitOnError)
+	storePath := fs.String("store", envOr("SYNTHOS_PROOF_VOUCHERS_PATH", "/var/lib/synthos-proof/vouchers.json"), "path to voucher hash store JSON")
+	batch := fs.String("batch", "", "filter by batch name")
+	status := fs.String("status", "", "filter by status (unused|used|revoked)")
+	_ = fs.Parse(args)
+
+	store, err := NewVoucherStore(*storePath)
+	if err != nil {
+		log.Fatalf("open voucher store %s: %v", *storePath, err)
+	}
+	records := store.List(*batch, *status)
+	if len(records) == 0 {
+		fmt.Println("No matching voucher codes found.")
+		return
+	}
+	for _, r := range records {
+		short := r.CodeHash
+		if len(short) > 12 {
+			short = short[:12]
+		}
+		fmt.Printf("hash=%s... batch=%s status=%s expires=%s used_at=%s tx_id=%s\n",
+			short, r.Batch, r.Status, r.ExpiresAt, r.UsedAt, r.TxID)
+	}
+}
+
+func runVoucherRevoke(args []string) {
+	fs := flag.NewFlagSet("voucher-revoke", flag.ExitOnError)
+	storePath := fs.String("store", envOr("SYNTHOS_PROOF_VOUCHERS_PATH", "/var/lib/synthos-proof/vouchers.json"), "path to voucher hash store JSON")
+	code := fs.String("code", "", "single plaintext code to revoke")
+	hash := fs.String("hash", "", "single code SHA-256 hash to revoke")
+	batch := fs.String("batch", "", "batch name to revoke all unused codes in")
+	_ = fs.Parse(args)
+
+	store, err := NewVoucherStore(*storePath)
+	if err != nil {
+		log.Fatalf("open voucher store %s: %v", *storePath, err)
+	}
+	now := time.Now().UTC()
+	switch {
+	case strings.TrimSpace(*code) != "":
+		ok, err := store.RevokeByHash(HashVoucherCode(*code), now)
+		if err != nil {
+			log.Fatalf("revoke code: %v", err)
+		}
+		if !ok {
+			log.Fatal("code not found")
+		}
+		fmt.Println("Revoked code.")
+	case strings.TrimSpace(*hash) != "":
+		ok, err := store.RevokeByHash(*hash, now)
+		if err != nil {
+			log.Fatalf("revoke hash: %v", err)
+		}
+		if !ok {
+			log.Fatal("code hash not found")
+		}
+		fmt.Println("Revoked code hash.")
+	case strings.TrimSpace(*batch) != "":
+		n, err := store.RevokeBatch(*batch, now)
+		if err != nil {
+			log.Fatalf("revoke batch: %v", err)
+		}
+		fmt.Printf("Revoked %d unused code(s) in batch %q.\n", n, strings.TrimSpace(*batch))
+	default:
+		log.Fatal("voucher-revoke requires --code, --hash, or --batch")
+	}
+}
+
 func runServe(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	listen := fs.String("listen", envOr("SYNTHOS_PROOF_LISTEN", "127.0.0.1:8443"), "listen address")
@@ -184,6 +317,7 @@ func runServe(args []string) {
 	cometRPC := fs.String("comet-rpc", envOr("SYNTHOS_PROOF_COMET_RPC", "http://127.0.0.1:37657"), "testnet CometBFT RPC URL")
 	indexPath := fs.String("index", envOr("SYNTHOS_PROOF_INDEX_PATH", "proofs.json"), "path to persistent proof index JSON")
 	sessionsPath := fs.String("sessions", envOr("SYNTHOS_PROOF_SESSIONS_PATH", "sessions.json"), "path to persistent Stripe sessions JSON")
+	vouchersPath := fs.String("vouchers", envOr("SYNTHOS_PROOF_VOUCHERS_PATH", "vouchers.json"), "path to persistent voucher hashes JSON")
 	siteURL := fs.String("site-url", envOr("STRIPE_RETURN_BASE", envOr("SYNTHOS_PROOF_SITE_URL", "https://www.ishamwilliamsblockchains.com")), "public website base URL for Stripe redirects")
 	keyFile := fs.String("key-file", envOr("SYNTHOS_PROOF_SEALER_KEY_FILE", ""), "path to 0600 sealer private key file")
 	tlsCert := fs.String("tls-cert", envOr("SYNTHOS_PROOF_TLS_CERT", ""), "TLS certificate PEM path (optional)")
@@ -227,6 +361,10 @@ func runServe(args []string) {
 	if err != nil {
 		log.Fatalf("open session store: %v", err)
 	}
+	voucherStore, err := NewVoucherStore(*vouchersPath)
+	if err != nil {
+		log.Fatalf("open voucher store: %v", err)
+	}
 
 	var stripeClient StripeClient
 	stripeKey := strings.TrimSpace(os.Getenv("STRIPE_SECRET_KEY"))
@@ -260,6 +398,8 @@ func runServe(args []string) {
 		SealerAddr:          sealer.Address(),
 		Index:               idx,
 		Sessions:            sessStore,
+		Vouchers:            voucherStore,
+		VoucherFailLimiter:  newFailedAttemptLimiter(voucherMaxWrongPerHour, time.Hour),
 		Authorizer:          AdminTokenAuthorizer{Token: adminToken},
 		FounderTokenSHA256:  founderTokenHash,
 		FounderPassEnabled:  founderPassEnabled,
