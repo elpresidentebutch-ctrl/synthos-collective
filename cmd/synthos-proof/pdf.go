@@ -14,7 +14,8 @@ import (
 
 const (
 	verifyBaseURL       = "https://ishamwilliamsblockchains.com/verify"
-	disclaimerText      = "SYNTHOS Proof™ is a blockchain timestamp proof, not a legal notary service."
+	footerTitleText     = "SYNTHOS Proof™ — Blockchain File Timestamping"
+	footerLineText      = "A tamper-proof record that your file existed, unchanged, on a specific date."
 	testnetWatermarkTxt = "TESTNET — NOT A REAL PROOF"
 	mainnetChainID      = "synthos-mainnet-1"
 )
@@ -191,13 +192,17 @@ func GenerateCertificatePDF(rec ProofRecord) ([]byte, error) {
 	pdf.SetTextColor(25, 80, 160)
 	pdf.MultiCell(128, 4.0, pdfText(verifyURL), "", "L", false)
 
-	// Disclaimer footer
+	// Footer
 	pdf.SetDrawColor(210, 215, 225)
 	pdf.Line(18, 271, 192, 271)
-	pdf.SetXY(18, 274)
-	pdf.SetFont("Helvetica", "I", 9.5)
+	pdf.SetXY(18, 273.5)
+	pdf.SetFont("Helvetica", "B", 9)
+	pdf.SetTextColor(55, 65, 80)
+	pdf.CellFormat(174, 4.5, pdfText(footerTitleText), "", 1, "C", false, 0, "")
+	pdf.SetX(18)
+	pdf.SetFont("Helvetica", "I", 8.8)
 	pdf.SetTextColor(80, 90, 105)
-	pdf.MultiCell(174, 5, pdfText(disclaimerText), "", "C", false)
+	pdf.CellFormat(174, 4.5, pdfText(footerLineText), "", 0, "C", false, 0, "")
 
 	// Testnet watermark whenever chain_id is not synthos-mainnet-1
 	if rec.ChainID != mainnetChainID {
