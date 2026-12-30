@@ -293,3 +293,33 @@ func TestVoucherFailedSealReleasesCodeForRetry(t *testing.T) {
 		t.Fatalf("expected code marked used after retry, got %+v", used)
 	}
 }
+
+func TestVoucherReloadsCodesCreatedWhileServerRunning(t *testing.T) {
+	srv, _, vs, now := newVoucherTestServer(t)
+	h := srv.Handler()
+
+	// Simulate an external CLI process (`voucher-create`) writing to the same
+	// vouchers.json file while the server is already running.
+	cliStore, err := NewVoucherStore(vs.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	codes, err := cliStore.CreateBatch("live-batch", 1, now.Add(90*24*time.Hour), *now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Running server must redeem the newly created code without restarting.
+	body := fmt.Sprintf(`{"hash":%q,"code":%q,"title":"Hot Reload Proof"}`, shaHex("hot-reload-doc"), codes[0])
+	rec := postVoucherSeal(h, "203.0.113.50", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for code created while server running, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Verify the CLI view sees the code as used on disk.
+	used := cliStore.List("live-batch", VoucherStatusUsed)
+	if len(used) != 1 {
+		t.Fatalf("expected CLI store to see code marked used, got %+v", used)
+	}
+}

@@ -55,10 +55,12 @@ type VoucherRecord struct {
 // VoucherStore is a persistent, thread-safe store mapping SHA-256 hashes of
 // free stamp codes to their VoucherRecord. Plaintext codes are never stored.
 type VoucherStore struct {
-	mu       sync.Mutex
-	path     string
-	records  map[string]VoucherRecord
-	reserved map[string]bool
+	mu          sync.Mutex
+	path        string
+	records     map[string]VoucherRecord
+	reserved    map[string]bool
+	lastModTime time.Time
+	lastSize    int64
 }
 
 // NewVoucherStore loads an existing JSON voucher store from path or initializes an empty one.
@@ -71,23 +73,53 @@ func NewVoucherStore(path string) (*VoucherStore, error) {
 	if path == "" {
 		return s, nil
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return s, nil
-		}
+	if err := s.reloadLocked(true); err != nil {
 		return nil, err
-	}
-	if len(data) == 0 {
-		return s, nil
-	}
-	if err := json.Unmarshal(data, &s.records); err != nil {
-		return nil, err
-	}
-	if s.records == nil {
-		s.records = make(map[string]VoucherRecord)
 	}
 	return s, nil
+}
+
+// reloadLocked reloads records from disk when force is true or when the file's
+// modification time or size has changed since the last read/write.
+// In-memory reservations in s.reserved are preserved across reloads.
+func (s *VoucherStore) reloadLocked(force bool) error {
+	if s.path == "" {
+		return nil
+	}
+	info, err := os.Stat(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !force && info.ModTime().Equal(s.lastModTime) && info.Size() == s.lastSize {
+		return nil
+	}
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if len(data) == 0 {
+		s.records = make(map[string]VoucherRecord)
+		s.lastModTime = info.ModTime()
+		s.lastSize = info.Size()
+		return nil
+	}
+	var loaded map[string]VoucherRecord
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		return err
+	}
+	if loaded == nil {
+		loaded = make(map[string]VoucherRecord)
+	}
+	s.records = loaded
+	s.lastModTime = info.ModTime()
+	s.lastSize = info.Size()
+	return nil
 }
 
 // NormalizeVoucherCode trims whitespace, uppercases, and returns a canonical
@@ -136,6 +168,7 @@ func (s *VoucherStore) CreateBatch(batch string, count int, expiresAt time.Time,
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.reloadLocked(false)
 
 	plainCodes := make([]string, 0, count)
 	created := now.UTC().Format(time.RFC3339)
@@ -177,6 +210,9 @@ func (s *VoucherStore) Reserve(rawCode string, now time.Time) (string, VoucherRe
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.reloadLocked(false); err != nil {
+		return "", VoucherRecord{}, fmt.Errorf("reload voucher store: %w", err)
+	}
 
 	rec, ok := s.records[codeHash]
 	if !ok {
@@ -212,6 +248,7 @@ func (s *VoucherStore) MarkUsed(codeHash string, txID string, now time.Time) err
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer delete(s.reserved, codeHash)
+	_ = s.reloadLocked(false)
 
 	rec, ok := s.records[codeHash]
 	if !ok {
@@ -229,6 +266,7 @@ func (s *VoucherStore) RevokeByHash(codeHash string, now time.Time) (bool, error
 	h := strings.ToLower(strings.TrimSpace(codeHash))
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.reloadLocked(false)
 
 	rec, ok := s.records[h]
 	if !ok {
@@ -254,6 +292,7 @@ func (s *VoucherStore) RevokeBatch(batch string, now time.Time) (int, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.reloadLocked(false)
 
 	revoked := 0
 	ts := now.UTC().Format(time.RFC3339)
@@ -281,6 +320,7 @@ func (s *VoucherStore) List(batchFilter, statusFilter string) []VoucherRecord {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.reloadLocked(false)
 
 	out := make([]VoucherRecord, 0, len(s.records))
 	for _, rec := range s.records {
@@ -331,7 +371,14 @@ func (s *VoucherStore) saveLocked() error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		return err
+	}
+	if info, err := os.Stat(s.path); err == nil {
+		s.lastModTime = info.ModTime()
+		s.lastSize = info.Size()
+	}
+	return nil
 }
 
 // failedAttemptLimiter limits repeated wrong-code attempts per IP in a rolling window.
