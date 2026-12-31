@@ -35,6 +35,8 @@ import (
 
 const staleAfter = 5 * time.Minute
 const heartbeatFreshAfter = 2 * time.Minute
+const streakGraceAfter = 15 * time.Minute
+const ghostPruneAfter = 1 * time.Hour
 const rewardEpoch = 30 * 24 * time.Hour
 
 // nodeRekeyAfter is how long a node must be silent before its ID can be
@@ -69,7 +71,10 @@ type peer struct {
 	FirstHeartbeatAt   int64    `json:"first_heartbeat_at,omitempty"`
 	LastHeartbeatAt    int64    `json:"last_heartbeat_at,omitempty"`
 	ValidHeartbeats    uint64   `json:"valid_heartbeats,omitempty"`
-	VerifiedUptimeMS   int64    `json:"verified_uptime_ms,omitempty"`
+	VerifiedUptimeMS    int64   `json:"verified_uptime_ms,omitempty"`
+	ConsecutiveUptimeMS int64   `json:"consecutive_uptime_ms,omitempty"`
+	ConsecutiveUptimeS  int64   `json:"consecutive_uptime_s"`
+	UptimeStreakDays    float64 `json:"uptime_streak_days"`
 	LastNonce          string   `json:"last_nonce,omitempty"`
 	HostedProofSession bool     `json:"hosted_proof_session,omitempty"`
 
@@ -150,6 +155,7 @@ type earlyAccessPaymentIntent struct {
 
 type registryState struct {
 	Peers               map[string]peer                     `json:"peers"`
+	ArchivedPeers       map[string]peer                     `json:"archived_peers,omitempty"`
 	Mailbox             map[string][]mailboxMessage         `json:"mailbox"`
 	Contacts            []contactMessage                    `json:"contacts,omitempty"`
 	EarlyAccessPayments map[string]earlyAccessPaymentIntent `json:"early_access_payments,omitempty"`
@@ -231,6 +237,7 @@ func main() {
 	s := &server{
 		state: registryState{
 			Peers:               map[string]peer{},
+			ArchivedPeers:       map[string]peer{},
 			Mailbox:             map[string][]mailboxMessage{},
 			Contacts:            []contactMessage{},
 			EarlyAccessPayments: map[string]earlyAccessPaymentIntent{},
@@ -325,7 +332,7 @@ func main() {
 	go func() {
 		ticker := time.NewTicker(1 * time.Minute)
 		for range ticker.C {
-			s.pruneInactivePeers(staleAfter)
+			s.pruneInactivePeers(ghostPruneAfter)
 		}
 	}()
 
@@ -643,30 +650,53 @@ func (s *server) handleMailbox(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+const (
+	// lowHeartbeatPruneThreshold defines the maximum ValidHeartbeats for an
+	// offline node to be treated as a short-lived/test registration instead of
+	// an established node with 30-day outage protection (~5 min at 15s/hb).
+	lowHeartbeatPruneThreshold = 20
+	// lowHeartbeatPruneAfter is how long an offline low-heartbeat node is kept
+	// before pruning so a brand-new node gets a 24h restart grace window.
+	lowHeartbeatPruneAfter = 24 * time.Hour
+	// establishedNodePruneAfter is the 30-day grace window for real nodes with
+	// meaningful uptime history (> lowHeartbeatPruneThreshold heartbeats).
+	establishedNodePruneAfter = 30 * 24 * time.Hour
+)
+
 func (s *server) pruneInactivePeers(cutoff time.Duration) int {
 	s.mu.Lock()
+	if s.state.ArchivedPeers == nil {
+		s.state.ArchivedPeers = map[string]peer{}
+	}
 	now := time.Now()
 	pruned := 0
 	for name, p := range s.state.Peers {
+		lastActive := p.LastSeen
+		if lastActive == 0 {
+			lastActive = p.RegisteredAt
+		}
 		// Protection 5 (The 5-Minute Wipe Fix):
-		// Real nodes with verified uptime or valid signed heartbeats are NEVER deleted on a 5-minute blip.
-		// They can be offline for up to 30 days without losing their identity and progress.
+		// Established nodes with meaningful signed heartbeat history are NEVER
+		// deleted on a 5-minute blip (30-day grace window).
+		// Short-lived/test nodes with few heartbeats (<= 20) are tightly pruned
+		// after 24 hours offline so abandoned nodes don't clutter the live list.
+		// Pruning ONLY removes a node from s.state.Peers: its full record is
+		// preserved in s.state.ArchivedPeers so verified days, payout_address,
+		// heartbeat totals, and reward history survive if the node returns.
 		if isRealSignedHeartbeat(p) || p.VerifiedUptimeMS > 0 {
-			lastActive := p.LastSeen
-			if lastActive == 0 {
-				lastActive = p.RegisteredAt
+			retention := establishedNodePruneAfter
+			if p.ValidHeartbeats <= lowHeartbeatPruneThreshold && p.VerifiedUptimeMS < int64(24*time.Hour/time.Millisecond) {
+				retention = lowHeartbeatPruneAfter
 			}
-			if lastActive == 0 || now.Sub(time.UnixMilli(lastActive)) > 30*24*time.Hour {
+			if lastActive == 0 || now.Sub(time.UnixMilli(lastActive)) > retention {
+				s.state.ArchivedPeers[name] = p
 				delete(s.state.Peers, name)
 				pruned++
 			}
 			continue
 		}
-		lastActive := p.LastSeen
-		if lastActive == 0 {
-			lastActive = p.RegisteredAt
-		}
 		if lastActive == 0 || now.Sub(time.UnixMilli(lastActive)) > cutoff {
+			s.state.ArchivedPeers[name] = p
 			delete(s.state.Peers, name)
 			pruned++
 		}
@@ -695,7 +725,7 @@ func (s *server) handlePrunePeers(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	pruned := s.pruneInactivePeers(staleAfter)
+	pruned := s.pruneInactivePeers(ghostPruneAfter)
 	s.mu.RLock()
 	remaining := len(s.state.Peers)
 	s.mu.RUnlock()
@@ -703,7 +733,7 @@ func (s *server) handlePrunePeers(w http.ResponseWriter, r *http.Request) {
 		"ok":               true,
 		"pruned":           pruned,
 		"active_remaining": remaining,
-		"cutoff":           staleAfter.String(),
+		"cutoff":           ghostPruneAfter.String(),
 	})
 }
 
@@ -730,7 +760,7 @@ func (s *server) handleAPINetworkStatus(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	s.pruneInactivePeers(staleAfter)
+	s.pruneInactivePeers(ghostPruneAfter)
 
 	now := time.Now()
 	s.mu.RLock()
@@ -1320,7 +1350,12 @@ func (s *server) handleAPINodeRegister(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad json: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	nodeID := sanitize(defaultString(defaultString(body.NodeID, body.NodeIDCamel), body.PublicID))
+	rawNodeID := defaultString(defaultString(body.NodeID, body.NodeIDCamel), body.PublicID)
+	nodeID := sanitize(rawNodeID)
+	if rawNodeID != "" && (nodeID == "" || nodeID == "syn-" || nodeID == "syn-node-" || strings.HasSuffix(nodeID, "-")) {
+		http.Error(w, "invalid node_id: missing identifier suffix", http.StatusBadRequest)
+		return
+	}
 	if nodeID == "" {
 		nodeID = "syn-node-" + shortID()
 	}
@@ -1372,12 +1407,24 @@ func (s *server) handleAPINodeRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	existing, ok := s.state.Peers[nodeID]
+	fromArchive := false
+	if !ok {
+		if archived, aok := s.state.ArchivedPeers[nodeID]; aok {
+			existing = archived
+			ok = true
+			fromArchive = true
+		}
+	}
 	if ok && existing.PublicKey != "" && existing.PublicKey != publicKey {
 		// If the node is stale (> 5 minutes silent) or has 0 valid heartbeats, allow re-registration with corrected identity immediately.
-		if existing.ValidHeartbeats > 0 && existing.LastSeen != 0 && time.Since(time.UnixMilli(existing.LastSeen)) < staleAfter {
+		if !fromArchive && existing.ValidHeartbeats > 0 && existing.LastSeen != 0 && time.Since(time.UnixMilli(existing.LastSeen)) < staleAfter {
 			s.mu.Unlock()
 			http.Error(w, fmt.Sprintf("node %q is live with a different public key", nodeID), http.StatusConflict)
 			return
+		}
+		// Never overwrite an archived peer's verified history with a different public key.
+		if fromArchive {
+			fromArchive = false
 		}
 		ok = false
 	}
@@ -1388,6 +1435,7 @@ func (s *server) handleAPINodeRegister(w http.ResponseWriter, r *http.Request) {
 		entry.LastSeen = existing.LastSeen
 		entry.ValidHeartbeats = existing.ValidHeartbeats
 		entry.VerifiedUptimeMS = existing.VerifiedUptimeMS
+		entry.ConsecutiveUptimeMS = existing.ConsecutiveUptimeMS
 		entry.LastNonce = existing.LastNonce
 		entry.HostedProofSession = existing.HostedProofSession
 		entry.Height = existing.Height
@@ -1411,6 +1459,9 @@ func (s *server) handleAPINodeRegister(w http.ResponseWriter, r *http.Request) {
 			entry.HardwareCommitment = existing.HardwareCommitment
 		}
 		entry.ProofStatus = proofStatus(entry, time.Now())
+	}
+	if fromArchive {
+		delete(s.state.ArchivedPeers, nodeID)
 	}
 	s.state.Peers[nodeID] = entry
 	s.mu.Unlock()
@@ -1459,9 +1510,46 @@ func (s *server) handleAPINodeHeartbeat(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "nonce required", http.StatusBadRequest)
 		return
 	}
+	if body.Timestamp == "" {
+		http.Error(w, "timestamp required", http.StatusBadRequest)
+		return
+	}
+	hbTS, err := time.Parse(time.RFC3339, strings.TrimSpace(body.Timestamp))
+	if err != nil {
+		http.Error(w, "invalid timestamp: must be RFC3339", http.StatusBadRequest)
+		return
+	}
+	if skew := time.Since(hbTS); skew > 5*time.Minute || skew < -5*time.Minute {
+		http.Error(w, "heartbeat timestamp outside allowed 5-minute window", http.StatusBadRequest)
+		return
+	}
+	tip := truncate(strings.TrimSpace(body.Tip), 128)
+	stateRoot := truncate(strings.TrimSpace(defaultString(body.StateRoot, body.StateRootAlt)), 128)
+	if body.Height <= 0 || tip == "" || stateRoot == "" {
+		http.Error(w, "height > 0, tip, and state_root are required", http.StatusBadRequest)
+		return
+	}
+	if body.Height > 1 && (!isHexHash32(tip) || !isHexHash32(stateRoot)) {
+		http.Error(w, "invalid tip or state_root: expected 0x-prefixed 32-byte hex hash", http.StatusBadRequest)
+		return
+	}
+	if chainH := s.cachedChainHeight(); chainH > 0 {
+		if body.Height < chainH-1000 || body.Height > chainH+10 {
+			http.Error(w, fmt.Sprintf("heartbeat height %d out of range for chain height %d", body.Height, chainH), http.StatusBadRequest)
+			return
+		}
+	}
 
 	s.mu.Lock()
 	entry, ok := s.state.Peers[nodeID]
+	fromArchive := false
+	if !ok {
+		if archived, aok := s.state.ArchivedPeers[nodeID]; aok {
+			entry = archived
+			ok = true
+			fromArchive = true
+		}
+	}
 	if !ok {
 		s.mu.Unlock()
 		http.Error(w, "node is not registered", http.StatusNotFound)
@@ -1481,7 +1569,6 @@ func (s *server) handleAPINodeHeartbeat(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "replayed or non-increasing nonce", http.StatusBadRequest)
 		return
 	}
-	stateRoot := truncate(defaultString(body.StateRoot, body.StateRootAlt), 128)
 	message := canonicalHeartbeatMessage(nodeID, body.Height, truncate(body.Tip, 128), stateRoot, body.Timestamp, body.Nonce)
 	if err := verifyHeartbeatSignature(entry.PublicKey, body.Signature, message); err != nil {
 		s.mu.Unlock()
@@ -1498,11 +1585,22 @@ func (s *server) handleAPINodeHeartbeat(w http.ResponseWriter, r *http.Request) 
 		delta := nowMS - entry.LastHeartbeatAt
 		if delta > 0 {
 			maxDelta := int64(heartbeatFreshAfter / time.Millisecond)
-			if delta > maxDelta {
-				delta = maxDelta
+			if delta <= maxDelta {
+				entry.VerifiedUptimeMS += delta
+			} else {
+				entry.VerifiedUptimeMS += maxDelta
 			}
-			entry.VerifiedUptimeMS += delta
+			// Streaks allow up to streakGraceAfter (15 min) between signed
+			// heartbeats; longer gaps reset the streak to 0.
+			if delta <= int64(streakGraceAfter/time.Millisecond) {
+				entry.ConsecutiveUptimeMS += delta
+			} else {
+				entry.ConsecutiveUptimeMS = 0
+			}
 		}
+	}
+	if fromArchive {
+		delete(s.state.ArchivedPeers, nodeID)
 	}
 	entry.LastHeartbeatAt = nowMS
 	entry.LastSeen = nowMS
@@ -1966,15 +2064,31 @@ func (s *server) handleAPIValidatorsStaking(w http.ResponseWriter, r *http.Reque
 	})
 }
 
+func canonicalValidatorStakeMessage(nodeID, operatorAddress string, bondAmountSYN uint64, timestamp, nonce string) []byte {
+	return []byte(fmt.Sprintf(
+		"SYNTHOS_VALIDATOR_STAKE_V1\nnode_id=%s\noperator_address=%s\nbond_amount_syn=%d\ntimestamp=%s\nnonce=%s",
+		nodeID,
+		strings.ToLower(strings.TrimSpace(operatorAddress)),
+		bondAmountSYN,
+		strings.TrimSpace(timestamp),
+		strings.TrimSpace(nonce),
+	))
+}
+
 func (s *server) handleAPIValidatorStake(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	var body struct {
-		NodeID          string `json:"node_id"`
-		OperatorAddress string `json:"operator_address"`
-		BondAmountSYN   uint64 `json:"bond_amount_syn"`
+		NodeID            string `json:"node_id"`
+		OperatorAddress   string `json:"operator_address"`
+		BondAmountSYN     uint64 `json:"bond_amount_syn"`
+		OperatorPublicKey string `json:"operator_public_key"`
+		OperatorSignature string `json:"operator_signature"`
+		NodeSignature     string `json:"node_signature"`
+		Timestamp         string `json:"timestamp"`
+		Nonce             string `json:"nonce"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "bad json: "+err.Error(), http.StatusBadRequest)
@@ -1985,6 +2099,55 @@ func (s *server) handleAPIValidatorStake(w http.ResponseWriter, r *http.Request)
 	if nodeID == "" || addr == "" {
 		http.Error(w, "node_id and operator_address are required", http.StatusBadRequest)
 		return
+	}
+
+	isAdmin := s.authorized(r)
+	if !isAdmin {
+		if strings.TrimSpace(body.OperatorPublicKey) == "" ||
+			strings.TrimSpace(body.OperatorSignature) == "" ||
+			strings.TrimSpace(body.NodeSignature) == "" ||
+			strings.TrimSpace(body.Timestamp) == "" ||
+			strings.TrimSpace(body.Nonce) == "" {
+			http.Error(w, "unauthorized: operator_public_key, operator_signature, node_signature, timestamp, and nonce (or X-Registry-Secret) are required", http.StatusUnauthorized)
+			return
+		}
+		ts, err := time.Parse(time.RFC3339, strings.TrimSpace(body.Timestamp))
+		if err != nil {
+			http.Error(w, "invalid timestamp: must be RFC3339", http.StatusBadRequest)
+			return
+		}
+		if skew := time.Since(ts); skew > 5*time.Minute || skew < -5*time.Minute {
+			http.Error(w, "unauthorized: timestamp outside allowed 5-minute window", http.StatusUnauthorized)
+			return
+		}
+		opPubHex := strings.TrimPrefix(strings.TrimSpace(body.OperatorPublicKey), "0x")
+		opPubBytes, err := hex.DecodeString(opPubHex)
+		if err != nil || len(opPubBytes) != ed25519.PublicKeySize {
+			http.Error(w, "unauthorized: operator_public_key must be a 32-byte hex Ed25519 public key", http.StatusUnauthorized)
+			return
+		}
+		derivedAddr := string(chain.AddressFromPublicKey(ed25519.PublicKey(opPubBytes)))
+		if !sameAddress(derivedAddr, addr) {
+			http.Error(w, "unauthorized: operator_public_key does not derive operator_address", http.StatusUnauthorized)
+			return
+		}
+		stakeMsg := canonicalValidatorStakeMessage(nodeID, addr, body.BondAmountSYN, body.Timestamp, body.Nonce)
+		if err := verifyHeartbeatSignature(body.OperatorPublicKey, body.OperatorSignature, stakeMsg); err != nil {
+			http.Error(w, "unauthorized: invalid operator_signature: "+err.Error(), http.StatusUnauthorized)
+			return
+		}
+
+		s.mu.RLock()
+		entry, ok := s.state.Peers[nodeID]
+		s.mu.RUnlock()
+		if !ok {
+			http.Error(w, "node_id not registered yet — start your 1-Click Background Node first", http.StatusNotFound)
+			return
+		}
+		if err := verifyHeartbeatSignature(entry.PublicKey, body.NodeSignature, stakeMsg); err != nil {
+			http.Error(w, "unauthorized: invalid node_signature: "+err.Error(), http.StatusUnauthorized)
+			return
+		}
 	}
 
 	// Query on-chain balance if available, plus any verified Early Access allocations for this wallet
@@ -2689,6 +2852,10 @@ func (s *server) writePeerList(w http.ResponseWriter, activeOnly bool) {
 		order = append(order, peers[i].Name)
 		// Compute outside flag before stripping HouseholdIP
 		peers[i].Outside = s.isOutside(peers[i])
+		// Populate live consecutive streak fields for the onboarding leaderboard.
+		streak := currentConsecutiveUptime(peers[i], now)
+		peers[i].ConsecutiveUptimeS = int64(streak.Seconds())
+		peers[i].UptimeStreakDays = verifiedDays(streak)
 		// Privacy: strip home IP addresses before emitting peer list publicly.
 		peers[i].HouseholdIP = ""
 	}
@@ -2918,6 +3085,9 @@ func (s *server) load() error {
 	if st.Peers == nil {
 		st.Peers = map[string]peer{}
 	}
+	if st.ArchivedPeers == nil {
+		st.ArchivedPeers = map[string]peer{}
+	}
 	if st.Mailbox == nil {
 		st.Mailbox = map[string][]mailboxMessage{}
 	}
@@ -2982,8 +3152,8 @@ func (s *server) persist() error {
 // -----------------------------------------------------------------------
 
 const (
-	registryRateLimitRPS = 20        // sustained requests/sec allowed per client IP
-	registryRateBurst    = 40        // token bucket capacity, i.e. how far a burst may exceed the sustained rate
+	registryRateLimitRPS = 60        // sustained requests/sec allowed per client IP
+	registryRateBurst    = 120       // token bucket capacity, i.e. how far a burst may exceed the sustained rate
 	registryMaxBodyBytes = 64 * 1024 // no legitimate request to this registry needs anywhere near this
 )
 
@@ -3070,9 +3240,14 @@ func (rl *registryRateLimiter) cleanupLoop() {
 // secret can't gate them.
 func limitRequest(rl *registryRateLimiter, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		clientIP, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			clientIP = r.RemoteAddr
+		clientIP := extractHouseholdIP(r)
+		if clientIP == "" {
+			host, _, err := net.SplitHostPort(r.RemoteAddr)
+			if err == nil && host != "" {
+				clientIP = host
+			} else {
+				clientIP = r.RemoteAddr
+			}
 		}
 		if !rl.allow(clientIP) {
 			http.Error(w, "429 too many requests", http.StatusTooManyRequests)
@@ -3307,6 +3482,8 @@ func nodeStatus(p peer, now time.Time) map[string]any {
 		"valid_heartbeats":           p.ValidHeartbeats,
 		"verified_uptime_s":          int64(uptime.Seconds()),
 		"verified_days":              verifiedDays(uptime),
+		"consecutive_uptime_s":       int64(currentConsecutiveUptime(p, now).Seconds()),
+		"uptime_streak_days":         verifiedDays(currentConsecutiveUptime(p, now)),
 		"uptime_percent":             uptimePercent,
 		"uptime_percent_this_month":  uptimePercent,
 		"uptime_required_s":          int64(rewardEpoch.Seconds()),
@@ -3433,6 +3610,8 @@ func reliabilityReportForPeer(p peer, now time.Time) map[string]any {
 		"hosted_proof_session":  p.HostedProofSession,
 		"valid_heartbeats":      p.ValidHeartbeats,
 		"verified_uptime_s":     int64(uptime.Seconds()),
+		"consecutive_uptime_s":  int64(currentConsecutiveUptime(p, now).Seconds()),
+		"uptime_streak_days":    verifiedDays(currentConsecutiveUptime(p, now)),
 		"uptime_percentage":     uptimePercent,
 		"capabilities_verified": capabilityCount(p),
 		"capabilities_required": len(coreNodeCapabilities()),
@@ -3471,6 +3650,19 @@ func capabilityStatusMap(capabilities []string) map[string]bool {
 		}
 	}
 	return out
+}
+
+// currentConsecutiveUptime returns a peer's active unbroken uptime streak.
+// If the peer has no heartbeat or exceeded streakGraceAfter (15 min) since its
+// last signed heartbeat, the active streak resets to 0.
+func currentConsecutiveUptime(p peer, now time.Time) time.Duration {
+	if p.LastHeartbeatAt == 0 || p.ConsecutiveUptimeMS <= 0 {
+		return 0
+	}
+	if now.Sub(time.UnixMilli(p.LastHeartbeatAt)) > streakGraceAfter {
+		return 0
+	}
+	return time.Duration(p.ConsecutiveUptimeMS) * time.Millisecond
 }
 
 // verifiedDays reports verified uptime in days, rounded DOWN to one decimal
@@ -3598,6 +3790,53 @@ func canonicalHeartbeatMessage(nodeID string, height int64, tip string, stateRoo
 		strings.TrimSpace(timestamp),
 		strings.TrimSpace(nonce),
 	))
+}
+
+var hexHash32Re = regexp.MustCompile(`^0x[0-9a-fA-F]{64}$`)
+
+var (
+	chainHeightHTTPClient = &http.Client{Timeout: 2 * time.Second}
+	chainHeightMu         sync.Mutex
+	chainHeightCached     int64
+	chainHeightFetchedAt  time.Time
+)
+
+func isHexHash32(v string) bool {
+	return hexHash32Re.MatchString(strings.TrimSpace(v))
+}
+
+func (s *server) cachedChainHeight() int64 {
+	rpcBase := strings.TrimRight(strings.TrimSpace(env("SYNTHOS_NATIVE_RPC_URL", env("SYNTHOS_RPC_URL", ""))), "/")
+	if rpcBase == "" {
+		return 0
+	}
+	chainHeightMu.Lock()
+	if chainHeightCached > 0 && time.Since(chainHeightFetchedAt) < 10*time.Second {
+		h := chainHeightCached
+		chainHeightMu.Unlock()
+		return h
+	}
+	chainHeightMu.Unlock()
+
+	resp, err := chainHeightHTTPClient.Get(rpcBase + "/status")
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0
+	}
+	var st struct {
+		Height int64 `json:"height"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil || st.Height <= 0 {
+		return 0
+	}
+	chainHeightMu.Lock()
+	chainHeightCached = st.Height
+	chainHeightFetchedAt = time.Now()
+	chainHeightMu.Unlock()
+	return st.Height
 }
 
 func verifyHeartbeatSignature(publicKeyHex string, signatureHex string, message []byte) error {

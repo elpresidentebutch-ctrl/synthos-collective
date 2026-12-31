@@ -16,6 +16,7 @@ func newEmptyRegistry() *server {
 		insecureDev: true,
 		state: registryState{
 			Peers:               map[string]peer{},
+			ArchivedPeers:       map[string]peer{},
 			Mailbox:             map[string][]mailboxMessage{},
 			Contacts:            []contactMessage{},
 			EarlyAccessPayments: map[string]earlyAccessPaymentIntent{},
