@@ -3238,9 +3238,21 @@ func (rl *registryRateLimiter) cleanupLoop() {
 // request body size, applied ahead of every handler -- including the
 // unauthenticated self-service ones, which need it most since a shared
 // secret can't gate them.
+func isLoopbackAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	return ip != nil && ip.IsLoopback()
+}
+
 func limitRequest(rl *registryRateLimiter, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		clientIP := extractHouseholdIP(r)
+		var clientIP string
+		if isLoopbackAddr(r.RemoteAddr) {
+			clientIP = extractHouseholdIP(r)
+		}
 		if clientIP == "" {
 			host, _, err := net.SplitHostPort(r.RemoteAddr)
 			if err == nil && host != "" {

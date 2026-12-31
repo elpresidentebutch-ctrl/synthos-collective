@@ -177,3 +177,33 @@ func TestLimitRequest_UsesForwardedClientIP(t *testing.T) {
 		t.Fatalf("client B code = %d, want 200", recB.Code)
 	}
 }
+
+func TestLimitRequest_IgnoresForwardedHeadersFromNonLoopback(t *testing.T) {
+	rl := newRegistryRateLimiter()
+	h := limitRequest(rl, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Direct non-loopback client spoofing a different X-Forwarded-For on every request.
+	for i := 0; i < registryRateBurst; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/nodes", nil)
+		req.RemoteAddr = "198.51.100.77:54321"
+		req.Header.Set("X-Forwarded-For", "203.0.113."+string(rune('1'+(i%9))))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("direct client req %d code = %d, want 200", i, rec.Code)
+		}
+	}
+
+	// Next request with yet another spoofed header must still be blocked by RemoteAddr.
+	reqSpoof := httptest.NewRequest(http.MethodGet, "/api/nodes", nil)
+	reqSpoof.RemoteAddr = "198.51.100.77:54322"
+	reqSpoof.Header.Set("X-Forwarded-For", "192.0.2.99")
+	reqSpoof.Header.Set("CF-Connecting-IP", "192.0.2.100")
+	recSpoof := httptest.NewRecorder()
+	h.ServeHTTP(recSpoof, reqSpoof)
+	if recSpoof.Code != http.StatusTooManyRequests {
+		t.Fatalf("spoofed direct client code = %d, want 429", recSpoof.Code)
+	}
+}
