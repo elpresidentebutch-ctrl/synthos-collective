@@ -131,7 +131,7 @@ func checkTestnetNode(ctx context.Context, apiURL, network string) error {
 	if err != nil {
 		return err
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := outboundHTTPClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("the node isn't answering at that address yet: %v", err)
 	}
