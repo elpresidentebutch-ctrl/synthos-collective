@@ -2153,7 +2153,7 @@ func (s *server) handleAPIValidatorStake(w http.ResponseWriter, r *http.Request)
 	// Query on-chain balance if available, plus any verified Early Access allocations for this wallet
 	var verifiedBalance uint64
 	rpcURL := strings.TrimRight(env("SYNTHOS_NATIVE_RPC_URL", "http://127.0.0.1:8080"), "/")
-	if resp, err := http.Get(rpcURL + "/account?address=" + url.QueryEscape(addr)); err == nil {
+	if resp, err := outboundHTTPClient.Get(rpcURL + "/account?address=" + url.QueryEscape(addr)); err == nil {
 		var acct struct {
 			Balance uint64 `json:"balance"`
 		}
@@ -3808,6 +3808,7 @@ var hexHash32Re = regexp.MustCompile(`^0x[0-9a-fA-F]{64}$`)
 
 var (
 	chainHeightHTTPClient = &http.Client{Timeout: 2 * time.Second}
+	outboundHTTPClient    = &http.Client{Timeout: 10 * time.Second}
 	chainHeightMu         sync.Mutex
 	chainHeightCached     int64
 	chainHeightFetchedAt  time.Time
@@ -4080,7 +4081,7 @@ func evmRPC(url string, method string, params []any) (any, error) {
 		"method":  method,
 		"params":  params,
 	})
-	resp, err := http.Post(url, "application/json", bytes.NewReader(body))
+	resp, err := outboundHTTPClient.Post(url, "application/json", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -4143,7 +4144,7 @@ func allocateNativeSYN(intent earlyAccessPaymentIntent) (string, error) {
 		return "", err
 	}
 	data, _ := json.Marshal(tx)
-	resp, err := http.Post(rpcURL+"/submitTx", "application/json", bytes.NewReader(data))
+	resp, err := outboundHTTPClient.Post(rpcURL+"/submitTx", "application/json", bytes.NewReader(data))
 	if err != nil {
 		return "", err
 	}
@@ -4173,7 +4174,7 @@ func allocateNativeSYN(intent earlyAccessPaymentIntent) (string, error) {
 		if token := strings.TrimSpace(os.Getenv("SYNTHOS_PROPOSE_BLOCK_TOKEN")); token != "" {
 			req.Header.Set("X-Propose-Block-Token", token)
 		}
-		if resp, err := http.DefaultClient.Do(req); err == nil {
+		if resp, err := outboundHTTPClient.Do(req); err == nil {
 			_ = resp.Body.Close()
 		}
 	}
@@ -4181,7 +4182,7 @@ func allocateNativeSYN(intent earlyAccessPaymentIntent) (string, error) {
 }
 
 func synthosNonce(rpcURL string, address string) (uint64, error) {
-	resp, err := http.Get(rpcURL + "/account?address=" + address)
+	resp, err := outboundHTTPClient.Get(rpcURL + "/account?address=" + address)
 	if err != nil {
 		return 0, err
 	}

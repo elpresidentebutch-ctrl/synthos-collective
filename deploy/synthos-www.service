@@ -1,0 +1,23 @@
+[Unit]
+Description=SYNTHOS Cloudless Registry & Public Website
+After=network.target synthos-comet.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/var/www/synthos
+Environment=GOMEMLIMIT=1024MiB
+Environment=GOGC=50
+Environment=SYNTHOS_REGISTRY_STATE=/var/lib/synthos/cloudless-registry.json
+Environment=SYNTHOS_CORS_ORIGINS=*
+Environment=SYNTHOS_RPC_URL=http://127.0.0.1:8080
+Environment=SYNTHOS_NATIVE_RPC_URL=http://127.0.0.1:8080
+# Supply REGISTRY_SECRET and operator IP lists via a local systemd drop-in
+# (e.g., /etc/systemd/system/synthos-www.service.d/override.conf); never commit secrets.
+ExecStart=/usr/local/bin/cloudless-registry -listen 127.0.0.1:8090 -state /var/lib/synthos/cloudless-registry.json
+Restart=always
+RestartSec=5s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
