@@ -214,5 +214,6 @@ android/*.keystore
 dist/
 build/
 deploy/msix/
+scripts/seal-proof.ps1
 
 android/local.properties

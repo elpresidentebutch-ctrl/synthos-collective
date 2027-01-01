@@ -1,0 +1,4 @@
+# Reverse proxy with automatic HTTPS (Let's Encrypt) for the SYNTHOS Proof™ API
+proof-testnet.ishamwilliamsblockchains.com {
+    reverse_proxy 127.0.0.1:8443
+}
